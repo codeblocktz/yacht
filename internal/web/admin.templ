@@ -153,7 +153,12 @@ templ AdminTeam(d AdminTeamData) {
 						d.Team.Usage.StorageBytes, d.Team.Quota.StorageBytes, byteAmount(d.Team.Usage.StorageBytes))
 					@quotaField("buckets", "Buckets", "GiB", d.Form.Buckets, "decimal",
 						d.Team.Usage.BucketBytes, d.Team.Quota.BucketBytes, byteAmount(d.Team.Usage.BucketBytes))
+					@quotaField("public_ports", "Public ports", "", d.Form.PublicPorts, "numeric",
+						d.Team.Usage.PublicPorts, int64(d.Team.Quota.PublicPorts), portAmount(d.Team.Usage.PublicPorts))
 				</div>
+				@checkOption("no_public_ports", "1", "No public ports", d.Form.NoPublicPorts, false) {
+					Nothing this team runs may hold a public port. Ports it already holds stay; removing them is not undone.
+				}
 				<div class="flex items-center gap-2">
 					<button class="btn btn-primary" type="submit">Save quota</button>
 					<a class="btn btn-ghost" href="/admin/teams">Back to teams</a>

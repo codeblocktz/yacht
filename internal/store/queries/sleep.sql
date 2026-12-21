@@ -37,6 +37,9 @@ WHERE a.sleep_state = 'awake'
   -- traffic: by the sleeper's measure it is always idle, and it must never
   -- be put to sleep for it.
   AND a.cron_schedule = ''
+  -- Nothing but an HTTP request can wake an app, and a public port carries
+  -- no HTTP request the waker can answer. One holding any never sleeps.
+  AND NOT EXISTS (SELECT 1 FROM public_ports pp WHERE pp.app_id = a.id)
 ORDER BY a.id;
 
 -- Records the ingress controller's counter for an app. A counter that moved

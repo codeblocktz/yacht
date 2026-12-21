@@ -105,6 +105,10 @@ type Querier interface {
 	CountMailFailuresSince(ctx context.Context, since time.Time) (int64, error)
 	CountOwnersOfTeam(ctx context.Context, ownerID string) (int64, error)
 	CountPendingReleaseBackfills(ctx context.Context) (int64, error)
+	// How many a team holds, across all of its apps. Quota counts rows, not
+	// ranges: a TCP port and the same number in UDP are two ports the machines
+	// answer on.
+	CountPublicPorts(ctx context.Context, ownerID string) (int64, error)
 	// API tokens are a team's, like everything else scoped by owner_id. What a
 	// token may do is the lesser of its own role and its maker's current one, so
 	// the lookup joins the maker's membership: no membership, no token.
@@ -148,6 +152,12 @@ type Querier interface {
 	// A project's webhooks and their deliveries, scoped by owner like every
 	// other table, and by project where a page reads them.
 	CreateProjectWebhook(ctx context.Context, arg CreateProjectWebhookParams) (ProjectWebhook, error)
+	// Public ports: ports on every machine whose number is the same outside and
+	// inside the app. See the 00085 migration.
+	// Claims one port for an app. No upsert: a conflict means the gap the
+	// allocator chose was wrong or raced a write outside it, and the caller must
+	// roll back and pick again rather than take another app's port.
+	CreatePublicPort(ctx context.Context, arg CreatePublicPortParams) error
 	CreateSession(ctx context.Context, arg CreateSessionParams) (Session, error)
 	CreateSignupLink(ctx context.Context, arg CreateSignupLinkParams) (SignupLink, error)
 	// A push that changed no watched file: recorded, already finished, and never
@@ -224,6 +234,7 @@ type Querier interface {
 	DeleteProject(ctx context.Context, arg DeleteProjectParams) (int64, error)
 	DeleteProjectVariable(ctx context.Context, arg DeleteProjectVariableParams) (int64, error)
 	DeleteProjectWebhook(ctx context.Context, arg DeleteProjectWebhookParams) (int64, error)
+	DeletePublicPorts(ctx context.Context, arg DeletePublicPortsParams) (int64, error)
 	// Signing out ends an impersonation with the session, so the durable record
 	// gets its stop in the same statement that removes the row — there is no
 	// moment afterwards at which the session could still be asked what it was
@@ -619,6 +630,13 @@ type Querier interface {
 	ListProjectVariables(ctx context.Context, arg ListProjectVariablesParams) ([]ProjectVariable, error)
 	ListProjectWebhooks(ctx context.Context, arg ListProjectWebhooksParams) ([]ProjectWebhook, error)
 	ListProjects(ctx context.Context, ownerID string) ([]ListProjectsRow, error)
+	// Every row in the install's allocation range, so a new contiguous block is
+	// picked from what is free. Not owner-scoped: one number on a machine belongs
+	// to at most one app's protocol, whoever the owner is.
+	ListPublicPortHolds(ctx context.Context, arg ListPublicPortHoldsParams) ([]PublicPort, error)
+	// Everything an app holds, in the order the networking read turns into
+	// ranges.
+	ListPublicPortsByApp(ctx context.Context, arg ListPublicPortsByAppParams) ([]PublicPort, error)
 	// Joined to apps so the activity feed can name the workload without a second
 	// round trip per row. The join is on app_id AND owner_id: joining on app_id
 	// alone would be correct today and wrong the moment more than one owner exists.
@@ -697,6 +715,11 @@ type Querier interface {
 	// would be check-then-act: both see no password, both insert, one upserts over
 	// the other, and neither revokes.
 	LockPassword(ctx context.Context, userID uuid.UUID) (LockPasswordRow, error)
+	// Serializes allocation across every Yacht replica for the length of the
+	// transaction. The team quota's row lock cannot do it: two different teams
+	// may not add the same port either, and a team with no quota row has no row
+	// to lock. The key is arbitrary; it only has to be one no other use takes.
+	LockPublicPortAllocation(ctx context.Context) error
 	// Reads what a session is acting as, and who holds it, under lock. The lock is
 	// what makes a stop happen once: two requests racing to end the same
 	// impersonation serialise here, and the second finds nothing to end.

@@ -67,6 +67,8 @@ nothing you build here is locked in.
 | A domain that stops resolving is noticed and withdrawn | ✅ |
 | TLS from one shared wildcard certificate, for platform hostnames | ✅ |
 | A certificate of its own for every brought domain, from Let's Encrypt | ✅ |
+| A TCP proxy — one public port, rewritten to the app's own — for what does not speak HTTP | ✅ |
+| Public ports: contiguous TCP and UDP ranges with the same number outside the cluster as in, for media that tells its peers the port | ✅ |
 
 A brought domain cannot be covered by the platform wildcard, so each one is
 issued its own certificate through cert-manager, which the installer sets up.
@@ -75,6 +77,21 @@ redirected to HTTPS cluster-wide. The domain's page shows the certificate
 arriving, when it expires, and — if it does not arrive — what to check. An
 install without cert-manager serves brought domains over plain HTTP, and says
 so on the domain rather than leaving the browser to.
+
+What does not speak HTTP is reached in one of two ways. A **TCP proxy** is
+one public port per app — a database, say — which the cluster rewrites to the
+app's own port, so the app never knows it. **Public ports** are for the
+protocols that cannot work that way: WebRTC and SIP media tell their peers
+which port to send to, so the number outside the cluster has to be the number
+the app listens on. They are allocated in contiguous ranges, TCP or UDP,
+one port never shared between two apps, and they are open to the whole
+internet with no TLS and no proxy in between — what the app speaks on them is
+what the internet hears. Neither passes through the ingress, so neither is
+counted in an app's egress. Both are NodePorts, which the machines' firewalls
+must let in; public ports answer only on the machine the app's pod runs on,
+so the address a peer is given must resolve to every machine, and a deploy
+that moves the pod interrupts the media it was carrying. An app holding a
+public port never sleeps — nothing but an HTTP request could wake it.
 
 An app can **sleep** when it has had no requests for a while — 30 minutes by
 default, never under 5 — set per app or as a team default, and off until
@@ -98,7 +115,7 @@ certificates browsers do not trust. Re-run it with
 |---|---|
 | Live workload status read from the cluster | ✅ |
 | Cluster view — nodes, pods, volumes, events, utilisation | ✅ |
-| Per-team quotas on apps, CPU, memory and storage, set by the operator | ✅ |
+| Per-team quotas on apps, CPU, memory, storage and public ports, set by the operator | ✅ |
 | Act as a team for support — named operators only, re-checked every request, bannered on every page, recorded | ✅ |
 | Capacity — the cluster's room beside what every team has committed | ✅ |
 | Add a node, then cordon, drain, or remove one | ✅ |
@@ -535,6 +552,9 @@ checks apply, and settings that have not changed are not written again.
 | `YACHT_BASE_URL` | — | Public URL. **Setting it switches sign-in on** |
 | `YACHT_SMTP_ADDR` / `YACHT_RESEND_API_KEY` / `YACHT_CLOUDFLARE_EMAIL_TOKEN` | — | How sign-in links are delivered: one of them. None means they go to the log. An SMTP address on port 465 is TLS from the start; any other port uses STARTTLS when the relay offers it. Resend takes `YACHT_RESEND_FROM`; Cloudflare Email Sending's API (HTTPS, where a host blocks 465) takes `YACHT_CLOUDFLARE_EMAIL_ACCOUNT_ID` and `YACHT_CLOUDFLARE_EMAIL_FROM` (and `_REPLY_TO`), and a token with Email Sending: Edit; it sends each message as text and as the same text in HTML |
 | `YACHT_WAKER_ADDR` | — | `ip:port` the cluster reaches the waker at. **Setting it lets idle apps sleep.** The waker listens on its own port, never the dashboard's |
+| `YACHT_TCP_PROXY_HOST` | — | The name people connect to for an app's TCP proxy — any name resolving to the machines. Empty switches TCP proxies off |
+| `YACHT_TCP_PROXY_PORTS` | `30000-30085` | The range proxies are given. They are NodePorts, so within the cluster's NodePort range, and every machine's firewall must let them in |
+| `YACHT_PUBLIC_PORTS` | — | The range public ports are allocated from, for media protocols that tell their peers the port they listen on (WebRTC, SIP). Empty switches the feature off. NodePorts like the proxy range, never overlapping it, and only the machine running the app's pod answers. Requires `YACHT_TCP_PROXY_HOST` |
 | `YACHT_WAKE_TIMEOUT` | `60s` | How long a wake may take before the app goes back to sleep |
 | `YACHT_STAGE_CHANGES` | `true` | Edits to an app's variables and to the settings that roll out wait for **Deploy** on the canvas's changes bar rather than deploying as each is saved. `false` deploys every save at once |
 | `YACHT_DEFAULT_REGION` | — | The [region](#regions) new apps go to when nobody chooses, and that apps made before regions are recorded in. Empty leaves it to the open regions. Ignored while no node carries a region |

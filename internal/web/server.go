@@ -1109,6 +1109,8 @@ func (s *Server) Handler() http.Handler {
 				r.Post("/apps/{name}/networking/domain/delete", s.publicDomainRemove)
 				r.Post("/apps/{name}/networking/tcp-proxy", s.tcpProxyEnable)
 				r.Post("/apps/{name}/networking/tcp-proxy/delete", s.tcpProxyDisable)
+				r.Post("/apps/{name}/networking/public-ports", s.publicPortsAdd)
+				r.Post("/apps/{name}/networking/public-ports/delete", s.publicPortsRemove)
 			}
 
 			r.Post("/apps/{name}/storage", s.storageAttach)

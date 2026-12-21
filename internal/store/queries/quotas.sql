@@ -17,15 +17,17 @@ SELECT * FROM team_quotas WHERE owner_id = @owner_id;
 SELECT * FROM team_quotas WHERE owner_id = @owner_id FOR UPDATE;
 
 -- name: UpsertTeamQuota :one
-INSERT INTO team_quotas (owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, bucket_bytes)
-VALUES (@owner_id, @max_apps, @cpu_millis, @memory_bytes, @storage_bytes, @bucket_bytes)
+INSERT INTO team_quotas (owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, bucket_bytes, public_ports, no_public_ports)
+VALUES (@owner_id, @max_apps, @cpu_millis, @memory_bytes, @storage_bytes, @bucket_bytes, @public_ports, @no_public_ports)
 ON CONFLICT (owner_id) DO UPDATE
-SET max_apps      = excluded.max_apps,
-    cpu_millis    = excluded.cpu_millis,
-    memory_bytes  = excluded.memory_bytes,
-    storage_bytes = excluded.storage_bytes,
-    bucket_bytes  = excluded.bucket_bytes,
-    updated_at    = now()
+SET max_apps        = excluded.max_apps,
+    cpu_millis      = excluded.cpu_millis,
+    memory_bytes    = excluded.memory_bytes,
+    storage_bytes   = excluded.storage_bytes,
+    bucket_bytes    = excluded.bucket_bytes,
+    public_ports    = excluded.public_ports,
+    no_public_ports = excluded.no_public_ports,
+    updated_at      = now()
 RETURNING *;
 
 -- Each app as it is saved and, beside it, as the release it is running: with
@@ -73,6 +75,9 @@ SELECT t.id, t.display_name,
        coalesce(q.memory_bytes, 0)::bigint     AS quota_memory_bytes,
        coalesce(q.storage_bytes, 0)::bigint    AS quota_storage_bytes,
        coalesce(q.bucket_bytes, 0)::bigint     AS quota_bucket_bytes,
+       coalesce(q.public_ports, 0)::integer    AS quota_public_ports,
+       coalesce(q.no_public_ports, false)::boolean AS quota_no_public_ports,
+       (SELECT count(*) FROM public_ports pp WHERE pp.owner_id = t.id)::bigint AS public_ports,
        q.updated_at                            AS quota_updated_at,
        coalesce(p.pool, '')::text              AS pool
 FROM teams t
@@ -90,6 +95,9 @@ SELECT t.id, t.display_name,
        coalesce(q.memory_bytes, 0)::bigint     AS quota_memory_bytes,
        coalesce(q.storage_bytes, 0)::bigint    AS quota_storage_bytes,
        coalesce(q.bucket_bytes, 0)::bigint     AS quota_bucket_bytes,
+       coalesce(q.public_ports, 0)::integer    AS quota_public_ports,
+       coalesce(q.no_public_ports, false)::boolean AS quota_no_public_ports,
+       (SELECT count(*) FROM public_ports pp WHERE pp.owner_id = t.id)::bigint AS public_ports,
        q.updated_at                            AS quota_updated_at,
        coalesce(p.pool, '')::text              AS pool
 FROM teams t

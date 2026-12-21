@@ -50,6 +50,11 @@ type Quota struct {
 	// committed, like the rest: a bucket fills as files are put in it, so
 	// the store refuses the write that would pass it (limitBuckets).
 	BucketBytes int64
+
+	// PublicPorts is how many public ports the team may hold across its apps.
+	// NoPublicPorts refuses them outright even where the number is unlimited.
+	PublicPorts   int32
+	NoPublicPorts bool
 }
 
 // Unlimited reports whether nothing is limited, which is the answer for most
@@ -61,7 +66,7 @@ func (q Quota) Unlimited() bool {
 // Validate refuses a quota that cannot be meant. Negative is the only such
 // thing: zero already has a meaning.
 func (q Quota) Validate() error {
-	if q.Apps < 0 || q.CPUMillis < 0 || q.MemoryBytes < 0 || q.StorageBytes < 0 || q.BucketBytes < 0 {
+	if q.Apps < 0 || q.CPUMillis < 0 || q.MemoryBytes < 0 || q.StorageBytes < 0 || q.BucketBytes < 0 || q.PublicPorts < 0 {
 		return errors.New("a quota cannot be negative — leave it at zero for no limit")
 	}
 	return nil
@@ -77,6 +82,9 @@ type Usage struct {
 
 	// BucketBytes is what the team's buckets held when last measured.
 	BucketBytes int64
+
+	// PublicPorts is every public port row the team holds, across its apps.
+	PublicPorts int64
 }
 
 // TeamUsage is one team as the install's operator sees it: who it is, how many
@@ -209,6 +217,10 @@ type quotaChange struct {
 	// which nothing does today.
 	Storage int64
 
+	// PublicPorts is ports being added. Removing never needs a quota check:
+	// it is how a team gets back under one.
+	PublicPorts int64
+
 	// Region is where Added goes, on an install with regions: the install's
 	// capacity is then the region's machines against the apps in it. Empty
 	// for a change to an existing app, whose region is its own, and on an
@@ -263,11 +275,16 @@ func (q Quota) admit(now, next Usage) error {
 		now, next, at int64
 		unit          func(int64) string
 	}
+	if q.NoPublicPorts && next.PublicPorts > now.PublicPorts {
+		return fmt.Errorf("%w — this team's quota does not allow public ports. "+
+			"Ask whoever runs this install to change it", ErrQuotaExceeded)
+	}
 	for _, c := range []check{
 		{"apps", now.Apps, next.Apps, int64(q.Apps), countUnit},
 		{"CPU", now.CPUMillis, next.CPUMillis, q.CPUMillis, cpuUnit},
 		{"memory", now.MemoryBytes, next.MemoryBytes, q.MemoryBytes, bytesUnit},
 		{"storage", now.StorageBytes, next.StorageBytes, q.StorageBytes, bytesUnit},
+		{"public ports", now.PublicPorts, next.PublicPorts, int64(q.PublicPorts), portUnit},
 	} {
 		if c.at == 0 || c.next <= c.now || c.next <= c.at {
 			continue
@@ -296,6 +313,10 @@ func (s *Service) usageWith(
 	if err != nil {
 		return Usage{}, fmt.Errorf("app: read buckets: %w", err)
 	}
+	ports, err := q.CountPublicPorts(ctx, ownerID)
+	if err != nil {
+		return Usage{}, fmt.Errorf("app: read public ports: %w", err)
+	}
 	apps := make([]footprint, len(rows))
 	for i, a := range rows {
 		apps[i] = footprint{
@@ -307,6 +328,10 @@ func (s *Service) usageWith(
 	u := tally(apps, storage, c, 100)
 	for _, b := range buckets {
 		u.BucketBytes += b.SizeBytes
+	}
+	u.PublicPorts = ports
+	if c != nil {
+		u.PublicPorts += c.PublicPorts
 	}
 	return u, nil
 }
@@ -428,6 +453,7 @@ func (s *Service) SetQuota(ctx context.Context, ownerID string, q Quota) error {
 	_, err := s.q.UpsertTeamQuota(ctx, dbgen.UpsertTeamQuotaParams{
 		OwnerID: ownerID, MaxApps: q.Apps, CpuMillis: q.CPUMillis,
 		MemoryBytes: q.MemoryBytes, StorageBytes: q.StorageBytes, BucketBytes: q.BucketBytes,
+		PublicPorts: q.PublicPorts, NoPublicPorts: q.NoPublicPorts,
 	})
 	if err != nil {
 		if isForeignKeyViolation(err) {
@@ -438,7 +464,8 @@ func (s *Service) SetQuota(ctx context.Context, ownerID string, q Quota) error {
 	s.log.Info("team quota set", slog.String("team", ownerID),
 		slog.Int("apps", int(q.Apps)), slog.Int64("cpu_millis", q.CPUMillis),
 		slog.Int64("memory_bytes", q.MemoryBytes), slog.Int64("storage_bytes", q.StorageBytes),
-		slog.Int64("bucket_bytes", q.BucketBytes))
+		slog.Int64("bucket_bytes", q.BucketBytes), slog.Int("public_ports", int(q.PublicPorts)),
+		slog.Bool("no_public_ports", q.NoPublicPorts))
 	s.limitBuckets(ctx, false)
 	return nil
 }
@@ -498,11 +525,12 @@ func (s *Service) TeamUsage(ctx context.Context, ownerID string) (TeamUsage, err
 func teamUsage(r dbgen.GetTeamQuotaSummaryRow) TeamUsage {
 	t := TeamUsage{
 		TeamID: r.ID, TeamName: r.DisplayName, Members: r.Members, Pool: r.Pool,
-		Usage: Usage{StorageBytes: r.StorageBytes, BucketBytes: r.BucketBytes},
+		Usage: Usage{StorageBytes: r.StorageBytes, BucketBytes: r.BucketBytes, PublicPorts: r.PublicPorts},
 		Quota: Quota{
 			Apps: r.QuotaApps, CPUMillis: r.QuotaCpuMillis,
 			MemoryBytes: r.QuotaMemoryBytes, StorageBytes: r.QuotaStorageBytes,
-			BucketBytes: r.QuotaBucketBytes,
+			BucketBytes: r.QuotaBucketBytes, PublicPorts: r.QuotaPublicPorts,
+			NoPublicPorts: r.QuotaNoPublicPorts,
 		},
 	}
 	if r.QuotaUpdatedAt.Valid {
@@ -516,7 +544,8 @@ func toQuota(row dbgen.TeamQuota) Quota {
 	return Quota{
 		Apps: row.MaxApps, CPUMillis: row.CpuMillis,
 		MemoryBytes: row.MemoryBytes, StorageBytes: row.StorageBytes,
-		BucketBytes: row.BucketBytes,
+		BucketBytes: row.BucketBytes, PublicPorts: row.PublicPorts,
+		NoPublicPorts: row.NoPublicPorts,
 	}
 }
 
@@ -535,6 +564,13 @@ func countUnit(n int64) string {
 		return "1 app"
 	}
 	return strconv.FormatInt(n, 10) + " apps"
+}
+
+func portUnit(n int64) string {
+	if n == 1 {
+		return "1 port"
+	}
+	return strconv.FormatInt(n, 10) + " ports"
 }
 
 func cpuUnit(millis int64) string {

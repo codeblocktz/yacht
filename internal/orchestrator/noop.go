@@ -280,3 +280,22 @@ func (n *Noop) EraseVolume(_ context.Context, ref Ref, volume string) (VolumeEra
 
 // WaitVolumeGone has nothing to wait for.
 func (n *Noop) WaitVolumeGone(context.Context, Ref, string) error { return nil }
+
+// NodePorts returns the node ports every applied workload's public services
+// would occupy. There is no cluster whose other services need reading, but a
+// workload already applied here is still state a second allocation should not
+// be told is free.
+func (n *Noop) NodePorts(context.Context) ([]int32, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var ports []int32
+	for _, spec := range n.apps {
+		if spec.TCPProxyPort != 0 {
+			ports = append(ports, spec.TCPProxyPort)
+		}
+		for _, p := range spec.PublicPorts {
+			ports = append(ports, p.Port)
+		}
+	}
+	return ports, nil
+}

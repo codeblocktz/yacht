@@ -159,7 +159,7 @@ func (s *Service) attachPublicNetworking(ctx context.Context, a App, out *Networ
 	case !errors.Is(err, pgx.ErrNoRows):
 		return fmt.Errorf("app: read tcp proxy: %w", err)
 	}
-	return nil
+	return s.attachPublicPorts(ctx, a, out)
 }
 
 // privateName is the app's short private name, where the orchestrator keeps

@@ -48,8 +48,10 @@ type egressCounter interface {
 // app runs. Traffic between apps on the private network never passes through
 // it and is not counted, nor is the platform's own — the dashboard, the
 // buckets' S3 API. Not counted either: what an app sends out on its own
-// account, what a TCP proxy carries, and what a bucket serves, which reaches
-// the internet through one shared S3 address that nothing counts per bucket.
+// account, what a TCP proxy carries, what passes through an app's public
+// ports — none of which the ingress ever sees — and what a bucket serves,
+// which reaches the internet through one shared S3 address that nothing
+// counts per bucket.
 //
 // The window is whole seconds; from and to are truncated to them. Windows
 // that meet divide the counters' samples between them — one taken after from

@@ -796,6 +796,10 @@ func (e *Engine) compose(ctx context.Context, ov Overrides, version string) erro
 	if err != nil {
 		return err
 	}
+	publicFirst, publicLast, err := cfg.PublicPortsRange()
+	if err != nil {
+		return err
+	}
 	// Validated with the rest of the configuration, so this cannot fail on a
 	// Config that Load returned; a wrapper's hand-built one gets the reason.
 	backups, err := cfg.BackupStore()
@@ -853,6 +857,8 @@ func (e *Engine) compose(ctx context.Context, ov Overrides, version string) erro
 		TCPProxyHost:        cfg.TCPProxyHost,
 		TCPProxyPortFirst:   proxyFirst,
 		TCPProxyPortLast:    proxyLast,
+		PublicPortFirst:     publicFirst,
+		PublicPortLast:      publicLast,
 		Keeper:              e.Keeper,
 		ReservedDomains:     cfg.ReservedDomains,
 		PlatformZones:       platformZones,
@@ -898,6 +904,12 @@ func (e *Engine) compose(ctx context.Context, ov Overrides, version string) erro
 			slog.String("host", cfg.TCPProxyHost),
 			slog.String("ports", cfg.TCPProxyPorts),
 			slog.String("needs", "those ports open to the internet on every machine"))
+	}
+	if publicFirst != 0 {
+		log.Info("public ports enabled",
+			slog.String("host", cfg.TCPProxyHost),
+			slog.String("ports", cfg.PublicPorts),
+			slog.String("needs", "those ports open to the internet on the machines apps run on"))
 	}
 
 	if err := e.Apps.EnsureOwner(ctx, cfg.OwnerID, cfg.OwnerName, ""); err != nil {

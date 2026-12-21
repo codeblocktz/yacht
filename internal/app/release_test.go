@@ -37,6 +37,7 @@ func TestEveryAppSpecFieldHasOneReleaseOwner(t *testing.T) {
 		"TLSHosts": true, "CNAMETarget": true, "HTTPSOnly": true,
 		"RegistryAuth": true, "IssuedHosts": true, "CertIssuer": true,
 		"Waker": true, "Pool": true, "Region": true, "TCPProxyPort": true,
+		"PublicPorts": true,
 	}
 
 	typ := reflect.TypeOf(orchestrator.AppSpec{})
@@ -83,6 +84,7 @@ func TestAReleaseReconstructsTheWholeAppSpec(t *testing.T) {
 		TLSHosts:    []string{"web.example.test"},
 		IssuedHosts: []string{"shop.customer.test"}, CertIssuer: "yacht-acme",
 		HTTPSOnly: true, CNAMETarget: "edge.example.test", Pool: "pro",
+		PublicPorts: []orchestrator.PublicPort{{Protocol: orchestrator.PublicPortUDP, Port: 30100}},
 	}
 	want := orchestrator.AppSpec{
 		Ref: ref, ReleaseID: release.ID.String(), ConfigVersion: 7,
@@ -102,6 +104,7 @@ func TestAReleaseReconstructsTheWholeAppSpec(t *testing.T) {
 		TLSHosts:    []string{"web.example.test"},
 		IssuedHosts: []string{"shop.customer.test"}, CertIssuer: "yacht-acme",
 		HTTPSOnly: true, CNAMETarget: "edge.example.test", Pool: "pro",
+		PublicPorts: []orchestrator.PublicPort{{Protocol: orchestrator.PublicPortUDP, Port: 30100}},
 	}
 	if got := release.AppSpec(overlays); !reflect.DeepEqual(got, want) {
 		t.Fatalf("AppSpec mismatch\n got: %#v\nwant: %#v", got, want)

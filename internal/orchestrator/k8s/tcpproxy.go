@@ -123,23 +123,26 @@ func (o *Orchestrator) deleteTCPProxyPolicy(ctx context.Context, ref orchestrato
 	return nil
 }
 
-// syncTCPProxyPolicies brings the proxies' policies in one namespace into line
-// with the isolation in force, from the proxies' Services: EnsureIsolation's
-// counterpart for them. Turning isolation off removes the namespace's own
-// policy, and a proxy's left behind would then be the only policy selecting
-// the app's pods — shutting out everything but the proxied port. Turning it on
-// again would otherwise leave every proxy dropping connections until its app
-// next deployed.
+// syncTCPProxyPolicies brings the public Services' policies in one namespace
+// into line with the isolation in force, from the Services themselves:
+// EnsureIsolation's counterpart for them. The name is the first kind's; both
+// are here because they are the same exception to isolation. Turning isolation
+// off removes the namespace's own policy, and one of these left behind would
+// then be the only policy selecting the app's pods — shutting out everything
+// but the ports it names. Turning it on again would otherwise leave every
+// public port dropping connections until its app next deployed. An app may
+// have either Service or both, and a worker with no HTTP port may have only
+// public ports.
 func (o *Orchestrator) syncTCPProxyPolicies(ctx context.Context, namespace string, iso orchestrator.Isolation) error {
 	list, err := o.client.CoreV1().Services(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: orchestrator.LabelManagedBy + "=" + orchestrator.ManagedByValue,
 	})
 	if err != nil {
-		return fmt.Errorf("k8s: list tcp proxies in %q: %w", namespace, err)
+		return fmt.Errorf("k8s: list public services in %q: %w", namespace, err)
 	}
 	for _, svc := range list.Items {
 		name := svc.Labels[orchestrator.LabelApp]
-		if svc.Spec.Type != corev1.ServiceTypeNodePort || svc.Name != tcpProxyName(name) || len(svc.Spec.Ports) == 0 {
+		if svc.Spec.Type != corev1.ServiceTypeNodePort || len(svc.Spec.Ports) == 0 {
 			continue
 		}
 		spec := orchestrator.AppSpec{
@@ -147,10 +150,26 @@ func (o *Orchestrator) syncTCPProxyPolicies(ctx context.Context, namespace strin
 				Owner:     orchestrator.OwnerID(svc.Labels[orchestrator.LabelOwner]),
 				Namespace: namespace, Name: name,
 			},
-			Port: svc.Spec.Ports[0].Port,
 		}
-		if err := o.applyTCPProxyPolicy(ctx, iso, spec); err != nil {
-			return err
+		switch svc.Name {
+		case tcpProxyName(name):
+			spec.Port = svc.Spec.Ports[0].Port
+			if err := o.applyTCPProxyPolicy(ctx, iso, spec); err != nil {
+				return err
+			}
+		case publicPortsName(name):
+			for _, p := range svc.Spec.Ports {
+				protocol := orchestrator.PublicPortTCP
+				if p.Protocol == corev1.ProtocolUDP {
+					protocol = orchestrator.PublicPortUDP
+				}
+				spec.PublicPorts = append(spec.PublicPorts, orchestrator.PublicPort{
+					Protocol: protocol, Port: p.Port,
+				})
+			}
+			if err := o.applyPublicPortsPolicy(ctx, iso, spec); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

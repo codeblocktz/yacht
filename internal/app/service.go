@@ -319,6 +319,12 @@ type Options struct {
 	TCPProxyPortFirst int32
 	TCPProxyPortLast  int32
 
+	// PublicPortFirst and PublicPortLast bound the ports apps may be given as
+	// public ports, both included. Zero switches the feature off. They are
+	// reached at TCPProxyHost, whose name the dashboard shows for both.
+	PublicPortFirst int32
+	PublicPortLast  int32
+
 	// CertIssuer is the cluster-wide certificate issuer custom domains are
 	// given certificates from. Empty means the install has none, and a custom
 	// domain is served over plain HTTP.
@@ -1463,6 +1469,10 @@ func (s *Service) applyRelease(
 	if err != nil {
 		return err
 	}
+	publicPorts, err := s.publicPortsFor(ctx, q, effective)
+	if err != nil {
+		return err
+	}
 
 	// An app whose image has not been built yet gets its namespace and its
 	// hostname and nothing else. Applying the placeholder would create a
@@ -1507,6 +1517,7 @@ func (s *Service) applyRelease(
 		HTTPSOnly:    a.HTTPSOnly && len(hosts) > 0,
 		CNAMETarget:  cnameTargetFor(a, target),
 		TCPProxyPort: proxyPort,
+		PublicPorts:  publicPorts,
 		Asleep:       a.Sleep.State == SleepAsleep,
 		Waker:        s.wakerFor(a, hosts),
 		Pool:         pool,
