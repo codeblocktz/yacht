@@ -483,6 +483,14 @@ type ProjectWebhook struct {
 	CreatedAt     time.Time
 }
 
+type PublicPort struct {
+	AppID     uuid.UUID
+	OwnerID   string
+	Protocol  string
+	Port      int32
+	CreatedAt time.Time
+}
+
 type Region struct {
 	Name          string
 	DisplayName   string
@@ -574,13 +582,15 @@ type TeamPool struct {
 }
 
 type TeamQuota struct {
-	OwnerID      string
-	MaxApps      int32
-	CpuMillis    int64
-	MemoryBytes  int64
-	StorageBytes int64
-	UpdatedAt    time.Time
-	BucketBytes  int64
+	OwnerID       string
+	MaxApps       int32
+	CpuMillis     int64
+	MemoryBytes   int64
+	StorageBytes  int64
+	UpdatedAt     time.Time
+	BucketBytes   int64
+	PublicPorts   int32
+	NoPublicPorts bool
 }
 
 type TeamSleepDefault struct {

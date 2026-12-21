@@ -463,6 +463,36 @@ func galleryPages() []galleryPage {
 						Generated: true, Routed: true, Domain: "up.apps.example.com",
 						Port: 5001, Suggestions: []int32{5001, 8080},
 					}, app.TCPProxy{Available: true, Host: "proxy.apps.example.com", Port: 30042, Target: 5001}))),
+				section("Public ports held", "two ranges a media app advertises to its peers",
+					NetworkingSection(withPublicPorts(networkingGallery(app.PublicDomain{
+						Host: "web-production.up.apps.example.com", Label: "web-production",
+						Generated: true, Routed: true, Domain: "up.apps.example.com",
+						Port: 5001, Suggestions: []int32{5001, 8080},
+					}, app.TCPProxy{Available: true, Host: "proxy.apps.example.com"}), app.PublicPorts{
+						Available: true, Host: "proxy.apps.example.com",
+						Ranges: []app.PublicPortRange{
+							{Protocol: orchestrator.PublicPortUDP, First: 30100, Last: 30199},
+							{Protocol: orchestrator.PublicPortTCP, First: 30500, Last: 30500},
+						},
+					}))),
+				section("Public ports, none yet", "the range form, with what holding them means",
+					NetworkingSection(withPublicPorts(networkingGallery(app.PublicDomain{
+						Host: "web-production.up.apps.example.com", Label: "web-production",
+						Generated: true, Routed: true, Domain: "up.apps.example.com",
+						Port: 5001, Suggestions: []int32{5001, 8080},
+					}, app.TCPProxy{Available: true, Host: "proxy.apps.example.com"}), app.PublicPorts{
+						Available: true, Host: "proxy.apps.example.com",
+					}))),
+				section("Public ports over quota", "the form replaced by the reason",
+					NetworkingSection(withPublicPorts(networkingGallery(app.PublicDomain{
+						Host: "web-production.up.apps.example.com", Label: "web-production",
+						Generated: true, Routed: true, Domain: "up.apps.example.com",
+						Port: 5001, Suggestions: []int32{5001, 8080},
+					}, app.TCPProxy{Available: true, Host: "proxy.apps.example.com"}), app.PublicPorts{
+						Available: true, Host: "proxy.apps.example.com",
+						Unavailable: "This team already holds all 100 public ports its quota allows. " +
+							"Remove some, or ask whoever runs this install to raise it.",
+					}))),
 				section("Issued before names were generated", "kept where it is, and not answering without a port",
 					NetworkingSection(networkingGallery(app.PublicDomain{
 						Host: "web.apps.example.com", Label: "web", Domain: "up.apps.example.com",
@@ -1248,6 +1278,12 @@ func networkingGallery(pub app.PublicDomain, proxy app.TCPProxy) NetworkingData 
 			},
 		},
 	}
+}
+
+// withPublicPorts puts public ports on a networking gallery state.
+func withPublicPorts(d NetworkingData, ports app.PublicPorts) NetworkingData {
+	d.Net.PublicPorts = ports
+	return d
 }
 
 // issuingGallery is domainGallery on an install that issues custom domains

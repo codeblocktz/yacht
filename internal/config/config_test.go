@@ -687,3 +687,65 @@ func TestEnvExampleStartsStrict(t *testing.T) {
 		t.Error(".env.example does not set YACHT_NETWORK_ISOLATION=strict")
 	}
 }
+
+// Public ports are off until the operator names a range, need the host TCP
+// proxies are already reached at, and may not reuse a number a proxy can be
+// given — the cluster would refuse the Service after the row was written.
+func TestPublicPortsLoad(t *testing.T) {
+	setEnv(t, nil)
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if first, last, err := c.PublicPortsRange(); err != nil || first != 0 || last != 0 {
+		t.Errorf("PublicPortsRange = %d-%d, %v; want off by default", first, last, err)
+	}
+
+	setEnv(t, map[string]string{
+		"YACHT_TCP_PROXY_HOST": "proxy.example.com",
+		"YACHT_PUBLIC_PORTS":   "30100-31099",
+	})
+	if c, err = Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if first, last, _ := c.PublicPortsRange(); first != 30100 || last != 31099 {
+		t.Errorf("PublicPortsRange = %d-%d, want 30100-31099", first, last)
+	}
+
+	// Without the host there is no address to tell a peer to send media to.
+	setEnv(t, map[string]string{"YACHT_TCP_PROXY_HOST": "", "YACHT_PUBLIC_PORTS": "30100-31099"})
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "YACHT_TCP_PROXY_HOST") {
+		t.Errorf("Load accepted public ports without the host: %v", err)
+	}
+
+	// The ranges share the cluster's NodePort space; overlap would hand one
+	// number to two Services.
+	for _, overlapping := range []string{"30000-30100", "30050-30060", "30085-30100"} {
+		setEnv(t, map[string]string{
+			"YACHT_TCP_PROXY_HOST": "proxy.example.com",
+			"YACHT_PUBLIC_PORTS":   overlapping,
+		})
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "overlaps") {
+			t.Errorf("Load accepted YACHT_PUBLIC_PORTS=%q over the proxy range: %v", overlapping, err)
+		}
+	}
+
+	// Meeting the range is not overlapping it.
+	setEnv(t, map[string]string{
+		"YACHT_TCP_PROXY_HOST": "proxy.example.com",
+		"YACHT_PUBLIC_PORTS":   "30086-30100",
+	})
+	if _, err := Load(); err != nil {
+		t.Errorf("Load refused a range beginning where the proxy's ends: %v", err)
+	}
+
+	for _, bad := range []string{"31099-30100", "0-10", "30100-70000", "thirty"} {
+		setEnv(t, map[string]string{
+			"YACHT_TCP_PROXY_HOST": "proxy.example.com",
+			"YACHT_PUBLIC_PORTS":   bad,
+		})
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "YACHT_PUBLIC_PORTS") {
+			t.Errorf("Load accepted YACHT_PUBLIC_PORTS=%q: %v", bad, err)
+		}
+	}
+}

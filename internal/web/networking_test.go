@@ -33,6 +33,10 @@ type fakeNets struct {
 	unset     int
 	proxied   int
 	unproxied int
+
+	// pubAdded and pubRemoved are what the public ports forms asked for.
+	pubAdded   []string
+	pubRemoved []string
 }
 
 func (f *fakeNets) GenerateDomain(_ context.Context, _, _ string, port int32) (string, error) {
@@ -572,5 +576,107 @@ func TestANetworkingRefusalKeepsTheSection(t *testing.T) {
 	rec := do(h, signedInForm(http.MethodPost, "/apps/web/networking/tcp-proxy", ""))
 	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "every TCP proxy port") {
 		t.Errorf("refusal = %d, without the reason on the page", rec.Code)
+	}
+}
+
+func (f *fakeNets) AddPublicPorts(_ context.Context, _, _, protocol string, count int32) (app.PublicPortRange, error) {
+	if f.err != nil {
+		return app.PublicPortRange{}, f.err
+	}
+	f.pubAdded = append(f.pubAdded, protocol+":"+strconv.Itoa(int(count)))
+	return app.PublicPortRange{Protocol: orchestrator.PublicPortProtocol(protocol), First: 30100, Last: 30100 + count - 1}, nil
+}
+
+func (f *fakeNets) RemovePublicPorts(_ context.Context, _, _, protocol string, first, last int32) error {
+	f.pubRemoved = append(f.pubRemoved, protocol+":"+strconv.Itoa(int(first))+"-"+strconv.Itoa(int(last)))
+	return f.err
+}
+
+// Ranges are listed with the host a peer is configured with, copyable, each
+// with its own removal; and the add form stays offered beside them, because a
+// media app holds several.
+func TestNetworkingShowsPublicPorts(t *testing.T) {
+	h := netServer(t, &fakeNets{net: app.Networking{
+		Public: app.PublicDomain{Port: 3000, Suggestions: []int32{3000}},
+		PublicPorts: app.PublicPorts{
+			Available: true, Host: "proxy.apps.test",
+			Ranges: []app.PublicPortRange{
+				{Protocol: orchestrator.PublicPortUDP, First: 30100, Last: 30199},
+				{Protocol: orchestrator.PublicPortTCP, First: 30500, Last: 30500},
+			},
+		},
+	}})
+
+	body := do(h, signedIn(http.MethodGet, "/apps/web/domains")).Body.String()
+	for _, want := range []string{
+		"proxy.apps.test:30100-30199/UDP", `data-copy="proxy.apps.test:30100-30199/UDP"`,
+		"proxy.apps.test:30500-30500/TCP",
+		`action="/apps/web/networking/public-ports/delete"`,
+		`name="protocol" value="udp"`, `name="first" value="30100"`, `name="last" value="30199"`,
+		"data-confirm",
+		// What holding them means, said where they are added.
+		"open to the whole internet",
+		// Several ranges are ordinary: the form is offered beside the list.
+		`action="/apps/web/networking/public-ports"`, `name="count"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the public ports panel is missing %q", want)
+		}
+	}
+}
+
+// The empty states each say their own reason: the install's when the feature
+// is off, the quota's when it refuses.
+func TestNetworkingSaysWhyPublicPortsCannotBeAdded(t *testing.T) {
+	off := netServer(t, &fakeNets{net: app.Networking{
+		Public: app.PublicDomain{Port: 3000, Suggestions: []int32{3000}},
+	}})
+	body := do(off, signedIn(http.MethodGet, "/apps/web/domains")).Body.String()
+	if !strings.Contains(body, "Not offered on this install") || strings.Contains(body, `name="count"`) {
+		t.Error("an install without public ports does not say so, or offers the form anyway")
+	}
+
+	refused := netServer(t, &fakeNets{net: app.Networking{
+		Public: app.PublicDomain{Port: 3000, Suggestions: []int32{3000}},
+		PublicPorts: app.PublicPorts{
+			Available: true, Host: "proxy.apps.test",
+			Unavailable: "This team's quota does not allow public ports. Ask whoever runs this install to change it.",
+		},
+	}})
+	body = do(refused, signedIn(http.MethodGet, "/apps/web/domains")).Body.String()
+	if !strings.Contains(body, "quota does not allow public ports") || strings.Contains(body, `name="count"`) {
+		t.Error("a quota refusal is not shown, or the form is offered anyway")
+	}
+}
+
+// The forms post protocol and count, or protocol and the range's ends, and
+// come back to the networking tab.
+func TestPublicPortsFormsReachTheService(t *testing.T) {
+	nets := &fakeNets{}
+	h := netServer(t, nets)
+
+	rec := do(h, signedInForm(http.MethodPost, "/apps/web/networking/public-ports", "protocol=udp&count=100"))
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/apps/web/domains" {
+		t.Fatalf("add = %d to %q, want a redirect to the tab", rec.Code, rec.Header().Get("Location"))
+	}
+	if len(nets.pubAdded) != 1 || nets.pubAdded[0] != "udp:100" {
+		t.Errorf("added = %v, want udp:100", nets.pubAdded)
+	}
+
+	rec = do(h, signedInForm(http.MethodPost, "/apps/web/networking/public-ports/delete",
+		"protocol=tcp&first=30500&last=30599"))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("remove = %d", rec.Code)
+	}
+	if len(nets.pubRemoved) != 1 || nets.pubRemoved[0] != "tcp:30500-30599" {
+		t.Errorf("removed = %v, want tcp:30500-30599", nets.pubRemoved)
+	}
+
+	// What is not a number is refused before it reaches the service.
+	if rec := do(h, signedInForm(http.MethodPost, "/apps/web/networking/public-ports", "protocol=udp&count=many")); rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("a count that is not a number = %d, want 422", rec.Code)
+	}
+	if len(nets.pubAdded) != 1 {
+		t.Error("the malformed count reached the service")
 	}
 }

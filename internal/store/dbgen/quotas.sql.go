@@ -14,7 +14,7 @@ import (
 
 const getTeamQuota = `-- name: GetTeamQuota :one
 
-SELECT owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, updated_at, bucket_bytes FROM team_quotas WHERE owner_id = $1
+SELECT owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, updated_at, bucket_bytes, public_ports, no_public_ports FROM team_quotas WHERE owner_id = $1
 `
 
 // What a team may commit, and what it has.
@@ -34,6 +34,8 @@ func (q *Queries) GetTeamQuota(ctx context.Context, ownerID string) (TeamQuota, 
 		&i.StorageBytes,
 		&i.UpdatedAt,
 		&i.BucketBytes,
+		&i.PublicPorts,
+		&i.NoPublicPorts,
 	)
 	return i, err
 }
@@ -48,6 +50,9 @@ SELECT t.id, t.display_name,
        coalesce(q.memory_bytes, 0)::bigint     AS quota_memory_bytes,
        coalesce(q.storage_bytes, 0)::bigint    AS quota_storage_bytes,
        coalesce(q.bucket_bytes, 0)::bigint     AS quota_bucket_bytes,
+       coalesce(q.public_ports, 0)::integer    AS quota_public_ports,
+       coalesce(q.no_public_ports, false)::boolean AS quota_no_public_ports,
+       (SELECT count(*) FROM public_ports pp WHERE pp.owner_id = t.id)::bigint AS public_ports,
        q.updated_at                            AS quota_updated_at,
        coalesce(p.pool, '')::text              AS pool
 FROM teams t
@@ -57,18 +62,21 @@ WHERE t.id = $1
 `
 
 type GetTeamQuotaSummaryRow struct {
-	ID                string
-	DisplayName       string
-	Members           int64
-	StorageBytes      int64
-	BucketBytes       int64
-	QuotaApps         int32
-	QuotaCpuMillis    int64
-	QuotaMemoryBytes  int64
-	QuotaStorageBytes int64
-	QuotaBucketBytes  int64
-	QuotaUpdatedAt    pgtype.Timestamptz
-	Pool              string
+	ID                 string
+	DisplayName        string
+	Members            int64
+	StorageBytes       int64
+	BucketBytes        int64
+	QuotaApps          int32
+	QuotaCpuMillis     int64
+	QuotaMemoryBytes   int64
+	QuotaStorageBytes  int64
+	QuotaBucketBytes   int64
+	QuotaPublicPorts   int32
+	QuotaNoPublicPorts bool
+	PublicPorts        int64
+	QuotaUpdatedAt     pgtype.Timestamptz
+	Pool               string
 }
 
 func (q *Queries) GetTeamQuotaSummary(ctx context.Context, id string) (GetTeamQuotaSummaryRow, error) {
@@ -85,6 +93,9 @@ func (q *Queries) GetTeamQuotaSummary(ctx context.Context, id string) (GetTeamQu
 		&i.QuotaMemoryBytes,
 		&i.QuotaStorageBytes,
 		&i.QuotaBucketBytes,
+		&i.QuotaPublicPorts,
+		&i.QuotaNoPublicPorts,
+		&i.PublicPorts,
 		&i.QuotaUpdatedAt,
 		&i.Pool,
 	)
@@ -207,6 +218,9 @@ SELECT t.id, t.display_name,
        coalesce(q.memory_bytes, 0)::bigint     AS quota_memory_bytes,
        coalesce(q.storage_bytes, 0)::bigint    AS quota_storage_bytes,
        coalesce(q.bucket_bytes, 0)::bigint     AS quota_bucket_bytes,
+       coalesce(q.public_ports, 0)::integer    AS quota_public_ports,
+       coalesce(q.no_public_ports, false)::boolean AS quota_no_public_ports,
+       (SELECT count(*) FROM public_ports pp WHERE pp.owner_id = t.id)::bigint AS public_ports,
        q.updated_at                            AS quota_updated_at,
        coalesce(p.pool, '')::text              AS pool
 FROM teams t
@@ -216,18 +230,21 @@ ORDER BY lower(t.display_name), t.id
 `
 
 type ListTeamQuotasRow struct {
-	ID                string
-	DisplayName       string
-	Members           int64
-	StorageBytes      int64
-	BucketBytes       int64
-	QuotaApps         int32
-	QuotaCpuMillis    int64
-	QuotaMemoryBytes  int64
-	QuotaStorageBytes int64
-	QuotaBucketBytes  int64
-	QuotaUpdatedAt    pgtype.Timestamptz
-	Pool              string
+	ID                 string
+	DisplayName        string
+	Members            int64
+	StorageBytes       int64
+	BucketBytes        int64
+	QuotaApps          int32
+	QuotaCpuMillis     int64
+	QuotaMemoryBytes   int64
+	QuotaStorageBytes  int64
+	QuotaBucketBytes   int64
+	QuotaPublicPorts   int32
+	QuotaNoPublicPorts bool
+	PublicPorts        int64
+	QuotaUpdatedAt     pgtype.Timestamptz
+	Pool               string
 }
 
 // Every team with its quota, its pool, its storage and how many people are in
@@ -252,6 +269,9 @@ func (q *Queries) ListTeamQuotas(ctx context.Context) ([]ListTeamQuotasRow, erro
 			&i.QuotaMemoryBytes,
 			&i.QuotaStorageBytes,
 			&i.QuotaBucketBytes,
+			&i.QuotaPublicPorts,
+			&i.QuotaNoPublicPorts,
+			&i.PublicPorts,
 			&i.QuotaUpdatedAt,
 			&i.Pool,
 		); err != nil {
@@ -266,7 +286,7 @@ func (q *Queries) ListTeamQuotas(ctx context.Context) ([]ListTeamQuotasRow, erro
 }
 
 const lockTeamQuota = `-- name: LockTeamQuota :one
-SELECT owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, updated_at, bucket_bytes FROM team_quotas WHERE owner_id = $1 FOR UPDATE
+SELECT owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, updated_at, bucket_bytes, public_ports, no_public_ports FROM team_quotas WHERE owner_id = $1 FOR UPDATE
 `
 
 // Taken at the start of anything that would raise what a team has committed,
@@ -285,6 +305,8 @@ func (q *Queries) LockTeamQuota(ctx context.Context, ownerID string) (TeamQuota,
 		&i.StorageBytes,
 		&i.UpdatedAt,
 		&i.BucketBytes,
+		&i.PublicPorts,
+		&i.NoPublicPorts,
 	)
 	return i, err
 }
@@ -303,25 +325,29 @@ func (q *Queries) SumVolumeBytes(ctx context.Context, ownerID string) (int64, er
 }
 
 const upsertTeamQuota = `-- name: UpsertTeamQuota :one
-INSERT INTO team_quotas (owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, bucket_bytes)
-VALUES ($1, $2, $3, $4, $5, $6)
+INSERT INTO team_quotas (owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, bucket_bytes, public_ports, no_public_ports)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT (owner_id) DO UPDATE
-SET max_apps      = excluded.max_apps,
-    cpu_millis    = excluded.cpu_millis,
-    memory_bytes  = excluded.memory_bytes,
-    storage_bytes = excluded.storage_bytes,
-    bucket_bytes  = excluded.bucket_bytes,
-    updated_at    = now()
-RETURNING owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, updated_at, bucket_bytes
+SET max_apps        = excluded.max_apps,
+    cpu_millis      = excluded.cpu_millis,
+    memory_bytes    = excluded.memory_bytes,
+    storage_bytes   = excluded.storage_bytes,
+    bucket_bytes    = excluded.bucket_bytes,
+    public_ports    = excluded.public_ports,
+    no_public_ports = excluded.no_public_ports,
+    updated_at      = now()
+RETURNING owner_id, max_apps, cpu_millis, memory_bytes, storage_bytes, updated_at, bucket_bytes, public_ports, no_public_ports
 `
 
 type UpsertTeamQuotaParams struct {
-	OwnerID      string
-	MaxApps      int32
-	CpuMillis    int64
-	MemoryBytes  int64
-	StorageBytes int64
-	BucketBytes  int64
+	OwnerID       string
+	MaxApps       int32
+	CpuMillis     int64
+	MemoryBytes   int64
+	StorageBytes  int64
+	BucketBytes   int64
+	PublicPorts   int32
+	NoPublicPorts bool
 }
 
 func (q *Queries) UpsertTeamQuota(ctx context.Context, arg UpsertTeamQuotaParams) (TeamQuota, error) {
@@ -332,6 +358,8 @@ func (q *Queries) UpsertTeamQuota(ctx context.Context, arg UpsertTeamQuotaParams
 		arg.MemoryBytes,
 		arg.StorageBytes,
 		arg.BucketBytes,
+		arg.PublicPorts,
+		arg.NoPublicPorts,
 	)
 	var i TeamQuota
 	err := row.Scan(
@@ -342,6 +370,8 @@ func (q *Queries) UpsertTeamQuota(ctx context.Context, arg UpsertTeamQuotaParams
 		&i.StorageBytes,
 		&i.UpdatedAt,
 		&i.BucketBytes,
+		&i.PublicPorts,
+		&i.NoPublicPorts,
 	)
 	return i, err
 }

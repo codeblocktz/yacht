@@ -42,6 +42,12 @@ var (
 	ErrCannotSleep = errors.New("app: only an app with a public hostname can sleep — " +
 		"a request to it is what wakes it")
 
+	// ErrPublicPortsPreventSleep means the app holds public ports. Nothing
+	// but an HTTP request can wake it, and those ports carry no HTTP request
+	// the waker can answer.
+	ErrPublicPortsPreventSleep = errors.New("app: an app with public ports cannot sleep — " +
+		"nothing but an HTTP request can wake it; remove the public ports first")
+
 	// ErrWakeNoRoom means a sleeping app could not be woken because the
 	// install has no room for it right now. It stays asleep, and the next
 	// request after a minute tries again.
@@ -257,14 +263,24 @@ func timePtr(t pgtype.Timestamptz) *time.Time {
 func (s *Service) CanSleep() bool { return s.opts.Waker != nil }
 
 // sleepable says why an app cannot sleep, or nil when it can.
-func (s *Service) sleepable(a App) error {
+func (s *Service) sleepable(ctx context.Context, a App) error {
 	switch {
 	case !s.CanSleep():
 		return ErrSleepUnavailable
-	case a.Port == 0 || a.Internal:
-		return ErrCannotSleep
 	case a.ActiveReleaseID == nil:
 		return errors.New("app: an app sleeps once it has been deployed")
+	}
+	ports, err := s.q.ListPublicPortsByApp(ctx, dbgen.ListPublicPortsByAppParams{
+		OwnerID: a.OwnerID, AppID: a.ID,
+	})
+	if err != nil {
+		return fmt.Errorf("app: read public ports before sleep: %w", err)
+	}
+	if len(ports) > 0 {
+		return ErrPublicPortsPreventSleep
+	}
+	if a.Port == 0 || a.Internal {
+		return ErrCannotSleep
 	}
 	return nil
 }
@@ -367,7 +383,7 @@ func (s *Service) SleepStatus(ctx context.Context, ownerID, name string) (SleepS
 	}
 	st := SleepStatus{
 		Setting: a.Sleep.Setting, Team: team, Effective: a.Sleep.Setting.Effective(team),
-		Sleep: a.Sleep, Unavailable: s.sleepable(a),
+		Sleep: a.Sleep, Unavailable: s.sleepable(ctx, a),
 	}
 	for _, r := range rows {
 		st.History = append(st.History, toSleepInterval(r.ID, r.AppID, a.Name, r.SleptAt, r.IdleMinutes, r.WokeAt, r.WokeBy))
@@ -505,7 +521,7 @@ func (s *Service) SleepNow(ctx context.Context, ownerID, name string) error {
 // asked again once the app has been re-read under the convergence lock — the
 // sleeper decided from a reading that a request may since have overtaken.
 func (s *Service) sleep(ctx context.Context, a App, idle *int32, still ...func(App) bool) error {
-	if err := s.sleepable(a); err != nil {
+	if err := s.sleepable(ctx, a); err != nil {
 		return err
 	}
 	return s.withAppConvergenceLock(ctx, a.ID, func() error {
@@ -519,6 +535,12 @@ func (s *Service) sleep(ctx context.Context, a App, idle *int32, still ...func(A
 		a = toApp(row)
 		if a.Sleep.State != SleepAwake {
 			return nil
+		}
+		// Re-checked under the convergence lock, because adding public ports
+		// takes the same lock: whichever commits first decides, never a row
+		// written after this check but before the app is marked asleep.
+		if err := s.sleepable(ctx, a); err != nil {
+			return err
 		}
 		for _, ok := range still {
 			if !ok(a) {

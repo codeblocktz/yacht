@@ -84,7 +84,7 @@ func (s *Service) sleepIfIdle(
 	ctx context.Context, row dbgen.ListSleepCandidatesRow, counts map[orchestrator.Ref]int64,
 ) error {
 	a := toApp(row.App)
-	if s.sleepable(a) != nil {
+	if s.sleepable(ctx, a) != nil {
 		return nil
 	}
 	count, seen := counts[a.Ref()]
@@ -108,7 +108,8 @@ func (s *Service) sleepIfIdle(
 	err = s.sleep(ctx, a, &idle, func(fresh App) bool {
 		return idleFor(fresh, policy, time.Now())
 	})
-	if errors.Is(err, ErrOperationInFlight) || errors.Is(err, ErrCannotSleep) {
+	if errors.Is(err, ErrOperationInFlight) || errors.Is(err, ErrCannotSleep) ||
+		errors.Is(err, ErrPublicPortsPreventSleep) {
 		return nil
 	}
 	return err

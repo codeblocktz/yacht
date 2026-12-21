@@ -205,6 +205,16 @@ type Config struct {
 	// Service already took.
 	TCPProxyPorts string
 
+	// PublicPorts are the ports apps may be given as public ports, as
+	// YACHT_PUBLIC_PORTS says them: a range, "30100-31099", both ends
+	// included. Empty switches the feature off. Read through PublicPortsRange.
+	//
+	// Unlike a TCP proxy the number is the app's own listening port: what a
+	// WebRTC or SIP endpoint advertises to its peers is what the outside world
+	// reaches it on. They are reached at TCPProxyHost, and have the same
+	// NodePort and firewall constraints as TCPProxyPorts.
+	PublicPorts string
+
 	// NetworkIsolation is how far teams are kept apart on the cluster's
 	// network: "team" refuses every connection into a team's workloads from
 	// another team's or from a build; "strict" also limits what workloads
@@ -464,6 +474,7 @@ func Load() (Config, error) {
 		DNSResolver:              env("YACHT_DNS_RESOLVER", ""),
 		TCPProxyHost:             strings.ToLower(strings.TrimSuffix(strings.TrimSpace(env("YACHT_TCP_PROXY_HOST", "")), ".")),
 		TCPProxyPorts:            strings.TrimSpace(env("YACHT_TCP_PROXY_PORTS", defaultTCPProxyPorts)),
+		PublicPorts:              strings.TrimSpace(env("YACHT_PUBLIC_PORTS", "")),
 		NetworkIsolation:         env("YACHT_NETWORK_ISOLATION", ""),
 		EgressAllow:              env("YACHT_EGRESS_ALLOW", ""),
 		OutboundAllow:            envList("YACHT_OUTBOUND_ALLOW"),
@@ -570,6 +581,7 @@ func (c Config) validate() error {
 			"YACHT_MAX_BUILD_LOG_BYTES must be between 65536 (64 KiB) and 268435456 (256 MiB)"))
 	}
 	errs = append(errs, c.tcpProxyFaults()...)
+	errs = append(errs, c.publicPortFaults()...)
 	// A short shared secret is worse than none, because it invites exposing
 	// the dashboard while providing no real protection.
 	if c.AuthToken != "" && len(c.AuthToken) < 16 {
@@ -679,6 +691,30 @@ func (c Config) TCPProxyRange() (first, last int32, err error) {
 	return int32(f), int32(l), nil
 }
 
+// PublicPortsRange is the first and last port an app's public ports may be
+// given. Empty is off rather than a default: opening a hundred ports at a
+// time is something an install chooses, and the firewall around the nodes has
+// to be opened to match.
+func (c Config) PublicPortsRange() (first, last int32, err error) {
+	raw := strings.TrimSpace(c.PublicPorts)
+	if raw == "" {
+		return 0, 0, nil
+	}
+	lo, hi, ok := strings.Cut(raw, "-")
+	if !ok {
+		hi = lo
+	}
+	f, err1 := strconv.ParseInt(strings.TrimSpace(lo), 10, 32)
+	l, err2 := strconv.ParseInt(strings.TrimSpace(hi), 10, 32)
+	switch {
+	case err1 != nil || err2 != nil:
+		return 0, 0, fmt.Errorf("YACHT_PUBLIC_PORTS %q must be a port or a range such as 30100-31099", raw)
+	case f < 1 || l > 65535 || f > l:
+		return 0, 0, fmt.Errorf("YACHT_PUBLIC_PORTS %q must be ports between 1 and 65535, lowest first", raw)
+	}
+	return int32(f), int32(l), nil
+}
+
 // tcpProxyFaults validates the TCP proxy's settings.
 //
 // Checked at startup, because a range the cluster refuses would otherwise be
@@ -693,6 +729,31 @@ func (c Config) tcpProxyFaults() []error {
 		if fault := domainFault(c.TCPProxyHost); fault != "" {
 			errs = append(errs, fmt.Errorf("YACHT_TCP_PROXY_HOST %s", fault))
 		}
+	}
+	return errs
+}
+
+// publicPortFaults validates public ports. Their range is off when empty;
+// once set it needs the same host the dashboard already names for TCP proxies,
+// and it may not reuse a number a proxy can be given.
+func (c Config) publicPortFaults() []error {
+	first, last, err := c.PublicPortsRange()
+	if err != nil {
+		return []error{err}
+	}
+	if first == 0 {
+		return nil
+	}
+	var errs []error
+	if c.TCPProxyHost == "" {
+		errs = append(errs, errors.New(
+			"YACHT_PUBLIC_PORTS requires YACHT_TCP_PROXY_HOST — there would be no host to tell somebody to connect to"))
+		return errs
+	}
+	proxyFirst, proxyLast, err := c.TCPProxyRange()
+	if err == nil && first <= proxyLast && proxyFirst <= last {
+		errs = append(errs, fmt.Errorf(
+			"YACHT_PUBLIC_PORTS %d-%d overlaps YACHT_TCP_PROXY_PORTS %d-%d", first, last, proxyFirst, proxyLast))
 	}
 	return errs
 }

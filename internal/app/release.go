@@ -101,6 +101,11 @@ type ReleaseOverlays struct {
 	// connection string depends on, or bring back one they turned off.
 	TCPProxyPort int32
 
+	// PublicPorts are the app's public port rows, the same kind of routing: a
+	// rollback must not take away a port a peer was told to send media to, or
+	// bring back one somebody removed.
+	PublicPorts []orchestrator.PublicPort
+
 	// Asleep runs none of the release's replicas, and Waker routes its hosts
 	// to the waker; see sleep.go. The one overlay that reaches into a field
 	// the release owns: a sleeping app is still running that release, at
@@ -162,6 +167,7 @@ func (r Release) AppSpec(overlays ReleaseOverlays) orchestrator.AppSpec {
 		CNAMETarget:            overlays.CNAMETarget,
 		HTTPSOnly:              overlays.HTTPSOnly,
 		TCPProxyPort:           overlays.TCPProxyPort,
+		PublicPorts:            append([]orchestrator.PublicPort(nil), overlays.PublicPorts...),
 		RegistryAuth:           append([]byte(nil), overlays.RegistryAuth...),
 		Waker:                  waker,
 		Pool:                   overlays.Pool,

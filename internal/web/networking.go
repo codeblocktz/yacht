@@ -47,6 +47,11 @@ type Nets interface {
 	// EnableTCPProxy and DisableTCPProxy are the app's public TCP port.
 	EnableTCPProxy(ctx context.Context, ownerID, name string) (app.TCPProxy, error)
 	DisableTCPProxy(ctx context.Context, ownerID, name string) error
+
+	// AddPublicPorts and RemovePublicPorts are the app's directly exposed
+	// port ranges.
+	AddPublicPorts(ctx context.Context, ownerID, name, protocol string, count int32) (app.PublicPortRange, error)
+	RemovePublicPorts(ctx context.Context, ownerID, name, protocol string, first, last int32) error
 }
 
 // domainsFragment is the polled half of the custom domain list.
@@ -346,6 +351,61 @@ func (s *Server) tcpProxyDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.flashOK(w, r, "TCP proxy removed. Connections from outside the cluster stop reaching the app.")
+	http.Redirect(w, r, "/apps/"+name+"/"+tab, http.StatusSeeOther)
+}
+
+// formPortNumber reads a required small integer field. Unlike formNumber it
+// refuses what is not a number rather than treating it as zero: these fields
+// have no zero that means anything.
+func formPortNumber(r *http.Request, field, what string) (int32, error) {
+	n, err := strconv.ParseInt(strings.TrimSpace(r.FormValue(field)), 10, 32)
+	if err != nil {
+		return 0, errors.New(what + " must be a number")
+	}
+	return int32(n), nil
+}
+
+// publicPortsAdd gives the app a contiguous range.
+func (s *Server) publicPortsAdd(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	owner := identity.MustFromContext(ctx)
+	name, tab := chi.URLParam(r, "name"), networkingTab(r)
+
+	count, err := formPortNumber(r, "count", "the number of ports")
+	if err == nil {
+		var added app.PublicPortRange
+		if added, err = s.nets.AddPublicPorts(ctx, owner.ID, name, r.FormValue("protocol"), count); err == nil {
+			s.flashOK(w, r, "Public ports added: "+strconv.Itoa(int(added.First))+"-"+
+				strconv.Itoa(int(added.Last))+"/"+strings.ToUpper(string(added.Protocol))+
+				". They are open to the whole internet.")
+			http.Redirect(w, r, "/apps/"+name+"/"+tab, http.StatusSeeOther)
+			return
+		}
+	}
+	s.appActionFailed(w, r, name, tab, err)
+}
+
+// publicPortsRemove takes a range away.
+func (s *Server) publicPortsRemove(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	owner := identity.MustFromContext(ctx)
+	name, tab := chi.URLParam(r, "name"), networkingTab(r)
+
+	first, err := formPortNumber(r, "first", "the first port")
+	if err != nil {
+		s.appActionFailed(w, r, name, tab, err)
+		return
+	}
+	last, err := formPortNumber(r, "last", "the last port")
+	if err != nil {
+		s.appActionFailed(w, r, name, tab, err)
+		return
+	}
+	if err := s.nets.RemovePublicPorts(ctx, owner.ID, name, r.FormValue("protocol"), first, last); err != nil {
+		s.appActionFailed(w, r, name, tab, err)
+		return
+	}
+	s.flashOK(w, r, "Public ports removed. Peers already using them lose the media they carried.")
 	http.Redirect(w, r, "/apps/"+name+"/"+tab, http.StatusSeeOther)
 }
 

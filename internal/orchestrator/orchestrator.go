@@ -181,6 +181,34 @@ func (l ResourceLimits) OrDefaults() ResourceLimits {
 	return l
 }
 
+// PublicPortProtocol is the transport a public port answers.
+type PublicPortProtocol string
+
+const (
+	PublicPortTCP PublicPortProtocol = "tcp"
+	PublicPortUDP PublicPortProtocol = "udp"
+)
+
+// PublicPort is one port every machine answers on, with the same number
+// outside the cluster as the workload listens on inside it.
+type PublicPort struct {
+	Protocol PublicPortProtocol
+	Port     int32
+}
+
+// Validate checks a public port is one Kubernetes can serve.
+func (p PublicPort) Validate() error {
+	switch p.Protocol {
+	case PublicPortTCP, PublicPortUDP:
+	default:
+		return fmt.Errorf("public port protocol %q is not tcp or udp", p.Protocol)
+	}
+	if p.Port < 1 || p.Port > 65535 {
+		return fmt.Errorf("public port must be within 1-65535, got %d", p.Port)
+	}
+	return nil
+}
+
 // AppSpec is the desired state of a long-running workload.
 //
 // Note what is absent: there is no field for privileged execution, host
@@ -339,6 +367,17 @@ type AppSpec struct {
 	// to allocate, because it is what somebody's connection string says: it
 	// has to survive the Service behind it being deleted and made again.
 	TCPProxyPort int32
+
+	// PublicPorts are ports every machine answers on with the same number the
+	// workload listens on, TCP or UDP. Unlike TCPProxyPort they are for
+	// protocols whose endpoints are told the port: rewriting it would break
+	// the advertisement. Empty removes the Service that exposes them.
+	//
+	// Chosen above this seam for the same reason as TCPProxyPort: an endpoint
+	// already told to a peer has to survive the Service behind it being made
+	// again. They never alter the pod template — adding or removing one must
+	// not restart the workload whose peers are mid-stream.
+	PublicPorts []PublicPort
 
 	// RegistryAuth is a Docker config.json for pulling this app's image, when
 	// it comes from a private registry. Empty leaves the namespace without a
@@ -516,6 +555,9 @@ func (s AppSpec) Validate() error {
 	if s.TCPProxyPort > 0 && s.Port == 0 {
 		return errors.New("app spec: a tcp proxy requires a port to send connections to")
 	}
+	if err := s.validatePublicPorts(); err != nil {
+		return err
+	}
 	for _, h := range s.Hosts {
 		if !hostRE.MatchString(h) {
 			return fmt.Errorf("app spec: %q is not a valid hostname", h)
@@ -544,6 +586,29 @@ func (s AppSpec) Validate() error {
 			MaxHealthTimeoutSeconds, s.HealthTimeoutSeconds)
 	}
 	return s.validateWaker()
+}
+
+// validatePublicPorts checks the ports exposed beside the workload. The same
+// number may appear once in TCP and once in UDP, since they are different
+// sockets; twice in one protocol is one service port asked for twice.
+func (s AppSpec) validatePublicPorts() error {
+	if len(s.PublicPorts) == 0 {
+		return nil
+	}
+	if s.Schedule != "" {
+		return errors.New("app spec: a workload on a schedule cannot have public ports")
+	}
+	seen := make(map[PublicPort]bool, len(s.PublicPorts))
+	for _, p := range s.PublicPorts {
+		if err := p.Validate(); err != nil {
+			return fmt.Errorf("app spec: %w", err)
+		}
+		if seen[p] {
+			return fmt.Errorf("app spec: public port %d/%s is listed twice", p.Port, p.Protocol)
+		}
+		seen[p] = true
+	}
+	return nil
 }
 
 // validateIssued keeps IssuedHosts to names the Ingress actually routes and the
@@ -818,6 +883,14 @@ type NodeManager interface {
 	// it stops being part of the cluster, and shutting it down is a separate
 	// act somebody performs where the machine is.
 	DeleteNode(ctx context.Context, node string) error
+}
+
+// NodePortLister reports the node ports any service in the runtime already
+// holds. Optional because not every runtime has the concept; an allocation
+// made without the list goes by the table alone, but one made with it must
+// fail rather than guess when the list cannot be read.
+type NodePortLister interface {
+	NodePorts(ctx context.Context) ([]int32, error)
 }
 
 // ClusterInspector reports on the runtime itself rather than on workloads.

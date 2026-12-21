@@ -49,11 +49,13 @@ type Networking struct {
 	Namespace string
 
 	// Public is the app's platform hostname and what Generate Domain needs;
-	// Private, where other apps reach it; TCPProxy, its public TCP port. See
+	// Private, where other apps reach it; TCPProxy, its public TCP port;
+	// PublicPorts, the ranges it listens on the internet directly. See
 	// public_networking.go.
-	Public   PublicDomain
-	Private  PrivateEndpoint
-	TCPProxy TCPProxy
+	Public      PublicDomain
+	Private     PrivateEndpoint
+	TCPProxy    TCPProxy
+	PublicPorts PublicPorts
 }
 
 // Networking returns an app's routing.

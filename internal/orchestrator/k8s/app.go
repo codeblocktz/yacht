@@ -108,6 +108,9 @@ func (o *Orchestrator) ApplyApp(ctx context.Context, spec orchestrator.AppSpec) 
 	if err := o.applyTCPProxy(ctx, spec); err != nil {
 		return err
 	}
+	if err := o.applyPublicPorts(ctx, spec); err != nil {
+		return err
+	}
 
 	switch {
 	case spec.Waker != nil:
@@ -654,6 +657,10 @@ func (o *Orchestrator) DeleteApp(ctx context.Context, ref orchestrator.Ref) erro
 	}
 
 	if err := o.deleteTCPProxy(ctx, ref); err != nil {
+		return err
+	}
+
+	if err := o.deletePublicPorts(ctx, ref); err != nil {
 		return err
 	}
 

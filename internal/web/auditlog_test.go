@@ -174,3 +174,28 @@ func TestADomainCheckIsRecorded(t *testing.T) {
 		t.Errorf("domain.verify = %+v", ev)
 	}
 }
+
+// Public ports are routing somebody can open to the whole internet: who
+// added a range, and who removed one, is the log's to say — with the protocol
+// and the numbers, since "ports changed" is no answer to "who opened 30100".
+func TestPublicPortsAreRecorded(t *testing.T) {
+	log := &fakeAudit{}
+	h := testServer(t, Options{Apps: newFakeApps(sampleApp("owner-1", "web")), Nets: &fakeNets{}, Audit: log})
+
+	if rec := post(t, h, "/apps/web/networking/public-ports", url.Values{"protocol": {"udp"}, "count": {"100"}}); rec.Code != http.StatusSeeOther {
+		t.Fatalf("add = %d", rec.Code)
+	}
+	ev := log.only(t, "domain.public-ports.add")
+	if ev.Target != "web" || ev.TargetKind != "app" || ev.Detail["protocol"] != "udp" || ev.Detail["count"] != "100" {
+		t.Errorf("domain.public-ports.add = %+v, want app web, udp, 100", ev)
+	}
+
+	if rec := post(t, h, "/apps/web/networking/public-ports/delete",
+		url.Values{"protocol": {"udp"}, "first": {"30100"}, "last": {"30199"}}); rec.Code != http.StatusSeeOther {
+		t.Fatalf("remove = %d", rec.Code)
+	}
+	ev = log.only(t, "domain.public-ports.remove")
+	if ev.Target != "web" || ev.Detail["protocol"] != "udp" || ev.Detail["first"] != "30100" || ev.Detail["last"] != "30199" {
+		t.Errorf("domain.public-ports.remove = %+v, want app web, udp, 30100-30199", ev)
+	}
+}
