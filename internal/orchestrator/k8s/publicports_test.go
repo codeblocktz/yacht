@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -318,5 +319,32 @@ func TestNodePortsListsEveryServiceInTheCluster(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("the ingress's node port 30443 missing from %v", ports)
+	}
+}
+
+// A load balancer that keeps the caller's address holds a health check port
+// among the node ports without listing it with its others. One handed to an
+// app would be refused by the cluster after the row was written.
+func TestNodePortsCountsHealthCheckPorts(t *testing.T) {
+	ctx := context.Background()
+	o, client := testOrchestrator(t)
+	if _, err := client.CoreV1().Services("ingress").Create(ctx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "ingress"},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeLoadBalancer, HealthCheckNodePort: 30500,
+			ExternalTrafficPolicy: corev1.ServiceExternalTrafficPolicyLocal,
+			Ports:                 []corev1.ServicePort{{Port: 443, NodePort: 31443}},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := o.NodePorts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int32{30500, 31443} {
+		if !slices.Contains(got, want) {
+			t.Errorf("node ports = %v, missing %d", got, want)
+		}
 	}
 }

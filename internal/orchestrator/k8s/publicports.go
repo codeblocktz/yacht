@@ -142,6 +142,12 @@ func (o *Orchestrator) NodePorts(ctx context.Context) ([]int32, error) {
 	}
 	var ports []int32
 	for _, svc := range list.Items {
+		// A LoadBalancer Service that keeps the caller's address holds one
+		// more, for its health check, drawn from the same numbers and listed
+		// apart from its ports.
+		if p := svc.Spec.HealthCheckNodePort; p != 0 {
+			ports = append(ports, p)
+		}
 		for _, p := range svc.Spec.Ports {
 			if p.NodePort != 0 {
 				ports = append(ports, p.NodePort)
