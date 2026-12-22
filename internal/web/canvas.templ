@@ -52,6 +52,7 @@ templ Canvas(d CanvasData) {
 			// What the drawing joins, for the script. The cards below are still
 			// the server's, and are what a browser without the script shows.
 			@templ.JSONScript("canvas-graph", d.Graph())
+			@canvasHold()
 			<div class="canvas-inner" style={ canvasSize(d) }>
 				<svg class="canvas-edges" width={ strconv.Itoa(d.Width) } height={ strconv.Itoa(d.Height) }>
 					<defs>
@@ -187,7 +188,99 @@ templ Canvas(d CanvasData) {
 				}
 			}
 		}
+		@canvasPlace()
 	}
+}
+
+// canvasHold keeps the cards back until canvasPlace has put them where they
+// belong: the parser may stop to paint between the two. Written by a script,
+// so a browser without one is never left waiting for it.
+templ canvasHold() {
+	<script nonce="">document.querySelector("[data-canvas]").classList.add("canvas-placing");</script>
+}
+
+// canvasPlace moves the server's cards to where this person's view has them,
+// before the first paint.
+//
+// canvas.js used to do this, and it waits for the drawing library: the cards
+// were painted in the corner the server lays them out from, and a third of a
+// second later the whole canvas jumped across the window to where it had been
+// left. The view this settles on is the one canvas.js then takes over.
+//
+// In order: the view the last page had, if it was this canvas a moment ago —
+// saving something in a panel is a page load, and should not look like one;
+// the view stored for this project; or everything, fitted. Unless the first
+// answers, a panel opened by its address then slides the view so that its card
+// sits beside it, as Railway does: a panel over the card it is about leaves
+// nothing on screen saying which app this is.
+templ canvasPlace() {
+	<script nonce="">
+		(function() {
+			var canvas = document.querySelector("[data-canvas]");
+			var inner = canvas.querySelector(".canvas-inner");
+			try {
+				var MIN = 0.25, MAX = 2, MARGIN = 48;
+				var box = canvas.getBoundingClientRect();
+				var cardW = parseInt(canvas.dataset.cardW, 10);
+				var nodes = JSON.parse(document.getElementById("canvas-graph").textContent).nodes;
+				var clamp = function(n) { return Math.min(MAX, Math.max(MIN, n)); };
+				var good = function(v) { return v && isFinite(v.x) && isFinite(v.y) && v.zoom > 0; };
+				var read = function(store, key) {
+					try { return JSON.parse(store.getItem(key)); } catch (e) { return null; }
+				};
+				var was = read(sessionStorage, "yacht-place");
+				var kept = was && Date.now() - was.at < 15000 && good(was.view) &&
+					was.canvas === canvas.dataset.project + "/" + canvas.dataset.environment;
+				var stored = kept ? was.view : read(localStorage, "yacht.view." + (canvas.dataset.project || ""));
+				var view;
+				if (good(stored)) {
+					view = { x: stored.x, y: stored.y, zoom: clamp(stored.zoom) };
+				} else {
+					var l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+					nodes.forEach(function(n) {
+						l = Math.min(l, n.x); t = Math.min(t, n.y);
+						r = Math.max(r, n.x + cardW); b = Math.max(b, n.y + n.h);
+					});
+					var zoom = clamp(Math.min((box.width - MARGIN * 2) / (r - l), (box.height - MARGIN * 2) / (b - t), 1));
+					view = {
+						x: (box.width - (r - l) * zoom) / 2 - l * zoom,
+						y: (box.height - (b - t) * zoom) / 2 - t * zoom,
+						zoom: zoom
+					};
+				}
+				var told = null;
+				try { told = sessionStorage.getItem("yacht.keepView"); sessionStorage.removeItem("yacht.keepView"); } catch (e) {}
+				var card = canvas.querySelector(".canvas-card-open");
+				var sheet = document.querySelector("#canvas-sheet .canvas-sheet");
+				if (!kept && !told && card && sheet) {
+					var name = card.closest("[data-node]").getAttribute("data-node");
+					var node = nodes.filter(function(n) { return n.name === name; })[0];
+					/* A dialog not yet shown has no width. Drawn for the length of
+					   the question, which nobody sees. */
+					sheet.style.display = "flex";
+					var right = box.width - sheet.offsetWidth - MARGIN;
+					sheet.style.display = "";
+					var x = view.x + node.x * view.zoom, w = cardW * view.zoom;
+					if (right - MARGIN >= w && (x < MARGIN || x + w > right)) view.x += (MARGIN + right) / 2 - (x + w / 2);
+				}
+				inner.style.transformOrigin = "0 0";
+				inner.style.transform = "matrix(" + [view.zoom, 0, 0, view.zoom, view.x, view.y].join(",") + ")";
+				canvas.style.backgroundSize = 22 * view.zoom + "px " + 22 * view.zoom + "px";
+				canvas.style.backgroundPosition = view.x + "px " + view.y + "px";
+				window.yachtCanvasView = view;
+				/* The routed arrows replace the server's straight ones, which would
+				   otherwise be seen for a moment and change shape. If the drawing
+				   never comes, they are what there is. */
+				canvas.classList.add("canvas-awaiting");
+				window.addEventListener("load", function() {
+					canvas.classList.remove("canvas-awaiting");
+				});
+			} catch (e) {
+				/* The server's picture, where the server put it. */
+			}
+			canvas.classList.remove("canvas-placing");
+		})();
+	</script>
 }
 
 // stagedDock is the staged-changes bar at the foot of the open service's
@@ -214,7 +307,14 @@ const canvasSheetTitle = "canvas-sheet-title"
 // changing one.
 templ appPanelBody(d AppDetailData) {
 	@sheet.Header(sheet.HeaderProps{Class: "canvas-sheet-head"}) {
-		@sheet.Title(sheet.TitleProps{ID: canvasSheetTitle}) {
+		// Focused as the panel opens, so that is what is read out. Left to the
+		// browser it is the first thing that can be focused, which is the strip
+		// of tabs, with a ring drawn round it on every page load.
+		@sheet.Title(sheet.TitleProps{
+			ID:         canvasSheetTitle,
+			Class:      "focus:outline-none",
+			Attributes: templ.Attributes{"tabindex": "-1", "autofocus": true},
+		}) {
 			<span class="flex min-w-0 items-center gap-2.5">
 				@sourceMark(d.App.Source)
 				<span class="truncate">{ d.App.ServiceName() }</span>

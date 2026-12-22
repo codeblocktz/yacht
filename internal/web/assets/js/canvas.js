@@ -261,53 +261,18 @@
     apply();
   }
 
-  var saved = null;
-  try {
-    saved = JSON.parse(localStorage.getItem(viewKey));
-  } catch (e) {
-    // Nothing stored, or it was written by an older version.
-  }
-  if (saved && isFinite(saved.x) && isFinite(saved.y) && saved.zoom) {
-    view = { x: saved.x, y: saved.y, zoom: clamp(saved.zoom, MIN_ZOOM, MAX_ZOOM) };
-    apply();
+  // Where the view starts was worked out before the first paint, by the script
+  // under the cards (canvasPlace), and the cards are already drawn there. It is
+  // taken over rather than worked out again: two answers a pixel apart would be
+  // a canvas that jumps as this file arrives.
+  if (window.yachtCanvasView) {
+    view = window.yachtCanvasView;
+    apply(false);
   } else {
     fit();
   }
-  revealOpenCard();
-
-  // revealOpenCard slides the view so the card whose panel is open sits in
-  // the part of the canvas the panel leaves showing, as Railway does. A
-  // panel that hid the card it was about would leave nothing on screen
-  // saying which app this is, or what it is connected to.
-  //
-  // Only for a panel opened by its address. One opened from its card on this
-  // canvas keeps the view it was opened at: the card was on screen when it
-  // was clicked, and a canvas that moves under the click is the jump
-  // canvas-panel.js is there to prevent. It says so for a card it leaves to
-  // a full page load.
-  function revealOpenCard() {
-    var keep = null;
-    try {
-      keep = sessionStorage.getItem("yacht.keepView");
-      sessionStorage.removeItem("yacht.keepView");
-    } catch (e) {
-      // No storage: the slide is the worst of it.
-    }
-    if (keep) return;
-    var open = canvas.querySelector(".canvas-card-open");
-    var sheet = document.querySelector("#canvas-sheet .canvas-sheet");
-    if (!open || !sheet) return;
-    var cardBox = open.getBoundingClientRect();
-    var canvasBox = canvas.getBoundingClientRect();
-    // Its width rather than where it is: the panel may still be sliding in.
-    var visibleRight = canvasBox.right - sheet.offsetWidth - FIT_MARGIN;
-    var visibleLeft = canvasBox.left + FIT_MARGIN;
-    if (visibleRight - visibleLeft < cardBox.width) return; // a narrow window: nothing fits beside it
-    if (cardBox.left >= visibleLeft && cardBox.right <= visibleRight) return;
-    // Centred in what is left, keeping the zoom somebody chose.
-    view.x += (visibleLeft + visibleRight) / 2 - (cardBox.left + cardBox.right) / 2;
-    apply(false);
-  }
+  // The live view, for smooth.js to hand to the next page.
+  window.yachtCanvasView = view;
 
   var controls = document.querySelector("[data-canvas-controls]");
   if (controls) {
@@ -340,7 +305,11 @@
       if (event.target.closest("[data-canvas-controls]")) return;
       event.preventDefault();
       if (event.ctrlKey || event.metaKey) {
-        zoomTo(view.zoom * (event.deltaY < 0 ? 1.12 : 1 / 1.12), event.clientX, event.clientY);
+        // By how far, not only which way. A mouse wheel turns in notches and a
+        // pinch arrives as dozens of small steps; a fixed step made the pinch
+        // lurch. A notch is still the 12% it was.
+        var by = event.deltaY * (event.deltaMode === 1 ? 16 : 1);
+        zoomTo(view.zoom * Math.exp(-clamp(by, -12, 12) * 0.0095), event.clientX, event.clientY);
         return;
       }
       view.x -= event.shiftKey ? event.deltaY : event.deltaX;

@@ -143,7 +143,7 @@ templ AddNode(d AddNodeData) {
 	<div
 		hx-get={ d.StatusURL() }
 		hx-trigger="load, every 5s"
-		hx-swap="innerHTML"
+		hx-swap="morph:innerHTML"
 	>
 		@AddNodeNodes(d)
 	</div>
