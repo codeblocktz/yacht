@@ -34,10 +34,20 @@
 		form.requestSubmit ? form.requestSubmit() : form.submit();
 	});
 
-	// A log reads downwards, newest last, so the list opens on its end.
+	// A log reads downwards, newest last, so the list opens on its end, and
+	// stays there as it grows for as long as that is where the reader is.
+	// Somebody who has scrolled up is reading: every poll on the page used to
+	// take them back to the bottom.
+	var ends = new WeakMap();
 	function pinBottom(root) {
 		(root || document).querySelectorAll("[data-log-scroll]").forEach(function (el) {
-			el.scrollTop = el.scrollHeight;
+			if (!ends.has(el)) {
+				ends.set(el, true);
+				el.addEventListener("scroll", function () {
+					ends.set(el, atBottom(el));
+				}, { passive: true });
+			}
+			if (ends.get(el)) el.scrollTop = el.scrollHeight;
 		});
 	}
 

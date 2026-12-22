@@ -692,7 +692,7 @@ templ appDeployments(d AppDetailData) {
 		id="app-deployments"
 		hx-get={ "/apps/" + d.App.Name + "/deployments/fragment?token=" + deploymentsToken(d) }
 		hx-trigger={ deploymentsPoll(d) }
-		hx-swap="outerHTML"
+		hx-swap="morph:outerHTML"
 		aria-busy={ boolAttr(deploymentsInFlight(d)) }
 	>
 		@AppDeploymentsBody(d)

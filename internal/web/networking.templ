@@ -135,7 +135,7 @@ templ CustomDomainList(d NetworkingData) {
 	<div
 		id="custom-domains"
 		hx-get={ "/apps/" + d.App + "/domains/fragment" }
-		hx-swap="outerHTML"
+		hx-swap="morph:outerHTML"
 		if !d.Settled {
 			hx-trigger="every 3s"
 		}
