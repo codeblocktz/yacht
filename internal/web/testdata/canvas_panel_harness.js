@@ -161,6 +161,7 @@ function run(flow) {
       }
       return this;
     }
+    remove() { this.detach(); mutated(); }
     appendChild(c) { c.detach(); c.parentElement = this; this.children.push(c); mutated(); return c; }
     replaceChildren(...nodes) {
       this.children.forEach((c) => { c.parentElement = null; });
@@ -232,7 +233,7 @@ function run(flow) {
     return el;
   }
 
-  const report = { fetched: [], pushed: [], assigned: [], processed: 0, keepView: null, steps: {} };
+  const report = { announced: [], fetched: [], pushed: [], assigned: [], processed: 0, keepView: null, steps: {} };
 
   const body = new Element("body");
   const main = body.appendChild(new Element("main"));
@@ -268,6 +269,7 @@ function run(flow) {
     querySelector: (sel) => body.querySelector(sel),
     querySelectorAll: (sel) => body.querySelectorAll(sel),
     getElementById: (id) => body.all().find((el) => el.id === id) || null,
+    dispatchEvent: (e) => { report.announced.push(e.type); (document.listeners[e.type] || []).forEach((fn) => fn(e)); },
     adoptNode: (n) => n.detach(),
     importNode: (n, deep) => n.cloneNode(deep),
   };
@@ -323,7 +325,10 @@ function run(flow) {
     observe() {}
   }
   const sessionStorage = { setItem: (k, v) => { if (k === "yacht.keepView") report.keepView = v; } };
-  const ctx = { window, document, location, history, fetch, DOMParser, URL, sessionStorage, MutationObserver, console, queueMicrotask };
+  class CustomEvent {
+    constructor(type) { this.type = type; }
+  }
+  const ctx = { CustomEvent, window, document, location, history, fetch, DOMParser, URL, sessionStorage, MutationObserver, console, queueMicrotask };
   vm.createContext(ctx);
   vm.runInContext(dialogScript, ctx);
   vm.runInContext(panelScript, ctx);
@@ -420,10 +425,15 @@ const flows = {
       await h.answer();
       h.snap("tabbed", { sameDialog: h.look().dialog === dialog, focusOnTab: h.document.activeElement.getAttribute && h.document.activeElement.getAttribute("href") });
 
-      // Metrics starts its charts on page load, so it is left to the browser.
+      // Metrics and back out of it: swapped like any other, by the click.
       const metrics = h.look().dialog.querySelectorAll(".canvas-sheet-tabs a.tab").find((a) => a.getAttribute("href") === "/apps/api/metrics");
       h.report.metricsFollowed = !h.dispatch(metrics, "click", {}).defaultPrevented;
-      h.report.metricsKeepView = h.report.keepView;
+      await h.answer();
+      h.snap("metrics", { sameDialog: h.look().dialog === dialog });
+      const settings = h.look().dialog.querySelectorAll(".canvas-sheet-tabs a.tab").find((a) => a.getAttribute("href") === "/apps/api/settings");
+      h.report.leftMetricsFollowed = !h.dispatch(settings, "click", {}).defaultPrevented;
+      await h.answer();
+      h.snap("leftMetrics", { sameDialog: h.look().dialog === dialog });
 
       // Close: the exit runs, then the sheet is closed.
       const close = h.look().dialog.querySelectorAll("[data-tui-dialog-close]").find((b) => b.closest("[data-tui-dialog]").id === "canvas-sheet");
