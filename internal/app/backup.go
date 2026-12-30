@@ -123,7 +123,11 @@ type BackupOverview struct {
 // than spliced in: $OUT and $IN are paths, and the connection is the
 // engine's usual variables.
 type backupRecipe struct {
-	ext     string
+	ext string
+	// wait runs before dump and restore so a freshly started Job pod waits for
+	// the cluster's NetworkPolicy controller (e.g. K3s's kube-router) to sync
+	// the pod's IP into allowed ipsets before opening the first TCP connection.
+	wait    string
 	dump    string
 	restore string
 	env     func(a App, c DatabaseCredentials) map[string]string
@@ -135,6 +139,10 @@ type backupRecipe struct {
 var backupRecipes = map[Source]backupRecipe{
 	SourcePostgres: {
 		ext: "pgdump",
+		// Wait briefly for the database to be reachable before running pg_dump
+		// or pg_restore, falling through so a genuine failure still reports
+		// pg_dump/pg_restore's own error.
+		wait: `i=0; until pg_isready -q -t 2; do i=$((i+1)); if [ "$i" -ge 20 ]; then break; fi; sleep 1; done`,
 		// The custom format, so a restore can drop and recreate each object
 		// itself and in one transaction. Without owners: the role a dump was
 		// taken as is not always the one it is restored as.
@@ -287,9 +295,9 @@ func (s *Service) startBackup(ctx context.Context, a App, trigger, actor string,
 		job.SecretEnv = map[string]string{"UPLOAD_URL": put}
 		job.Env["OUT"] = backupScratch + "/dump"
 		job.Steps = []orchestrator.JobStep{
-			{Name: "dump", Image: image, Command: shell(recipe.dump)},
+			{Name: "dump", Image: image, Command: shell(withWait(recipe.wait, recipe.dump))},
 			{Name: "upload", Image: s.backupToolImage(), Command: shell(
-				`curl --fail --silent --show-error --retry 3 --upload-file "$OUT" ` +
+				`curl --fail --silent --show-error --retry 5 --retry-all-errors --upload-file "$OUT" ` +
 					`--output /dev/null --write-out '%{size_upload}' "$UPLOAD_URL" > /dev/termination-log`)},
 		}
 	default:
@@ -299,9 +307,9 @@ func (s *Service) startBackup(ctx context.Context, a App, trigger, actor string,
 		// Written beside the final name and moved into place, so a dump cut
 		// short is never mistaken for a whole one.
 		job.Steps = []orchestrator.JobStep{
-			{Name: "dump", Image: image, Command: shell(
-				`FINAL="$OUT"; OUT="$OUT.partial"; ` + recipe.dump +
-					` && mv "$OUT" "$FINAL" && stat -c %s "$FINAL" > /dev/termination-log`)},
+			{Name: "dump", Image: image, Command: shell(withWait(recipe.wait,
+				`FINAL="$OUT"; OUT="$OUT.partial"; `+recipe.dump+
+					` && mv "$OUT" "$FINAL" && stat -c %s "$FINAL" > /dev/termination-log`))},
 		}
 	}
 
@@ -374,14 +382,14 @@ func (s *Service) RestoreBackup(ctx context.Context, ownerID, name string, id uu
 		job.Env["IN"] = backupScratch + "/dump"
 		job.Steps = []orchestrator.JobStep{
 			{Name: "download", Image: s.backupToolImage(), Command: shell(
-				`curl --fail --silent --show-error --retry 3 --output "$IN" "$DOWNLOAD_URL"`)},
-			{Name: "restore", Image: image, Command: shell(recipe.restore)},
+				`curl --fail --silent --show-error --retry 5 --retry-all-errors --output "$IN" "$DOWNLOAD_URL"`)},
+			{Name: "restore", Image: image, Command: shell(withWait(recipe.wait, recipe.restore))},
 		}
 	default:
 		job.Volume = s.backupVolumeFor(ctx, a)
 		job.Env["IN"] = src.ObjectKey
 		job.Steps = []orchestrator.JobStep{
-			{Name: "restore", Image: image, Command: shell(recipe.restore)},
+			{Name: "restore", Image: image, Command: shell(withWait(recipe.wait, recipe.restore))},
 		}
 	}
 
@@ -548,6 +556,14 @@ func (s *Service) backupToolImage() string {
 
 // shell runs a script with sh, failing at the first command that does.
 func shell(script string) []string { return []string{"sh", "-ec", script} }
+
+// withWait prepends a readiness wait before cmd when wait is non-empty.
+func withWait(wait, cmd string) string {
+	if wait == "" {
+		return cmd
+	}
+	return wait + "; " + cmd
+}
 
 func (s *Service) failBackup(ctx context.Context, b Backup, cause error) (Backup, error) {
 	if _, err := s.q.FinishDatabaseBackup(ctx, dbgen.FinishDatabaseBackupParams{
