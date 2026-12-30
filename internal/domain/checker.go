@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
 
@@ -80,6 +81,8 @@ type Checker struct {
 
 	// now is injected so the schedule can be tested without waiting for it.
 	now func() time.Time
+
+	guard guard.Guard
 }
 
 // NewChecker builds a checker. A nil resolver disables it entirely, which is
@@ -92,7 +95,14 @@ func NewChecker(
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Checker{pool: pool, res: res, router: router, log: log, now: time.Now}
+	return &Checker{pool: pool, res: res, router: router, log: log, now: time.Now, guard: guard.Guard{Log: log}}
+}
+
+// Guarded has g run each check, so whoever g tells of a panic hears of one
+// here.
+func (c *Checker) Guarded(g guard.Guard) *Checker {
+	c.guard = g
+	return c
 }
 
 // Reserving has every pass refuse the names read gives, as AddCustom does.
@@ -117,6 +127,7 @@ func (c *Checker) Run(ctx context.Context) {
 	defer tick.Stop()
 
 	for {
+		guard.Alive(ctx, CheckInterval)
 		if err := c.Pass(ctx); err != nil && ctx.Err() == nil {
 			c.log.Warn("domain check pass", slog.String("error", err.Error()))
 		}
@@ -160,7 +171,10 @@ func (c *Checker) Pass(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		c.checkOne(ctx, q, reserved, row, now)
+		_ = c.guard.Each(ctx, "custom domains", row.Host, func() error {
+			c.checkOne(ctx, q, reserved, row, now)
+			return nil
+		})
 	}
 	return nil
 }

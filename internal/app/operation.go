@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -1349,6 +1350,7 @@ func (s *Service) RunOperationAdmission(ctx context.Context) {
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, time.Second)
 		if err := s.reclaimOperations(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Warn("operation reclaim paused", "error", err)
 		}
@@ -1358,6 +1360,7 @@ func (s *Service) RunOperationAdmission(ctx context.Context) {
 			s.log.Warn("waiting push admission paused", "error", err)
 		}
 		for {
+			guard.Alive(ctx, time.Second)
 			op, err := s.ClaimOperation(ctx)
 			if errors.Is(err, ErrNotFound) {
 				break

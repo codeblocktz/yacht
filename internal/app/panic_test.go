@@ -15,6 +15,10 @@ import (
 type panickingOrchestrator struct {
 	*recordingOrchestrator
 	apply, status bool
+	// only confines it to one app's name; empty is every app.
+	only string
+	// asked is the apps whose status was read.
+	asked map[string]bool
 }
 
 func (o *panickingOrchestrator) ApplyApp(ctx context.Context, spec orchestrator.AppSpec) error {
@@ -25,7 +29,10 @@ func (o *panickingOrchestrator) ApplyApp(ctx context.Context, spec orchestrator.
 }
 
 func (o *panickingOrchestrator) AppStatus(ctx context.Context, ref orchestrator.Ref) (orchestrator.AppStatus, error) {
-	if o.status {
+	if o.asked != nil {
+		o.asked[string(ref.Owner)+"/"+ref.Name] = true
+	}
+	if o.status && (o.only == "" || o.only == ref.Name) {
 		panic("a nil the status did not expect")
 	}
 	return o.recordingOrchestrator.AppStatus(ctx, ref)
@@ -148,5 +155,99 @@ func TestAWakeThatPanicsAnswersWhoeverWaits(t *testing.T) {
 	s.orch = orch
 	if err := s.Wake(ctx, id, a.Name); err != nil {
 		t.Fatalf("waking it by hand after: %v", err)
+	}
+}
+
+// One app nothing can be read of must not leave the apps after it, whoever
+// they belong to, unlooked at on every pass.
+func TestAnAppThatPanicsTheReconcilerLeavesTheRestTheirTurn(t *testing.T) {
+	ctx := context.Background()
+	told := make(chan guard.Panic, 64)
+	s, rec, pool := testService(t, Options{OnPanic: func(p guard.Panic) {
+		select {
+		case told <- p:
+		default:
+		}
+	}})
+	ownerID := owner(t, s, pool, "panic-reconcile")
+	for _, name := range []string{"aaa", "bad", "zzz"} {
+		if _, err := createAndDeploy(t, s, ctx, ownerID, CreateInput{
+			Name: name, Image: "nginx:1.27", Replicas: 1, Port: 8080,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orch := &panickingOrchestrator{recordingOrchestrator: rec, status: true, only: "bad", asked: map[string]bool{}}
+	s.orch = orch
+	if err := s.ReconcileApps(ctx); err != nil {
+		t.Fatalf("ReconcileApps = %v", err)
+	}
+	for _, name := range []string{"aaa", "bad", "zzz"} {
+		if !orch.asked[ownerID+"/"+name] {
+			t.Errorf("%s was not looked at", name)
+		}
+	}
+	select {
+	case p := <-told:
+		if p.Job != "app reconciler" || p.About != "bad" {
+			t.Errorf("told of %q about %q", p.Job, p.About)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("nobody was told")
+	}
+}
+
+// A waiting push that cannot be admitted waits by itself: the ones queued
+// after it, other teams' among them, are deployed in the same pass.
+func TestAWaitingPushThatPanicsDoesNotHoldUpTheOthers(t *testing.T) {
+	ctx := context.Background()
+	s, first, bad, badSecret := hookFixture(t, "panic-push")
+	good, err := s.Create(ctx, first, CreateInput{
+		Name: "good", Source: SourceGit, Replicas: 1, Port: 8080,
+		Repo: Repo{URL: "https://github.com/example/api", Branch: "main"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodSecret, err := s.EnableGitHook(ctx, first, good.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Redeploy(ctx, first, bad.Name); err != nil {
+		t.Fatal(err)
+	}
+	// The bad one is first in the queue.
+	for _, p := range []struct {
+		app    App
+		secret string
+	}{{bad, badSecret}, {good, goodSecret}} {
+		if result, err := s.DeliverPush(ctx, p.app.ID, signedPush(p.secret, "push", "refs/heads/main", sha)); err != nil {
+			t.Fatalf("push to %s: %q, %v", p.app.Name, result, err)
+		}
+		if err := s.CancelLiveDeployment(ctx, first, p.app.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := 0
+	s.opts.Admit = func(_ context.Context, r AdmitRequest) error {
+		if r.AppID == bad.ID {
+			asked++
+			panic("a nil the admission did not expect")
+		}
+		return nil
+	}
+	for range 3 {
+		if err := s.admitPendingPushes(ctx); err != nil {
+			t.Fatalf("admitPendingPushes = %v", err)
+		}
+	}
+	if got := liveTriggerOf(t, s, first, good.Name); got != "push:0123456" {
+		t.Errorf("the push behind the bad one: its live deploy is %q", got)
+	}
+	if hook, _ := s.GitHook(ctx, first, bad.Name); !hook.Pending {
+		t.Error("the push that panicked was lost")
+	}
+	if asked != 1 {
+		t.Errorf("it was tried %d times in three passes, want once: it waits longer each time", asked)
 	}
 }

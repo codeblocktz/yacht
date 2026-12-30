@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/codeblocktz/yacht/internal/app"
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -34,6 +35,7 @@ func (s *Service) WatchCrashes(ctx context.Context) {
 	tick := time.NewTicker(WatchInterval)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, WatchInterval)
 		s.CheckCrashes(ctx)
 		select {
 		case <-ctx.Done():
@@ -53,45 +55,48 @@ func (s *Service) CheckCrashes(ctx context.Context) {
 		return
 	}
 	for _, r := range rows {
-		status, err := s.orch.AppStatus(ctx, orchestrator.Ref{
-			Owner: orchestrator.OwnerID(r.OwnerID), Namespace: r.Namespace, Name: r.Name,
-		})
-		if err != nil {
-			// Not there, or the cluster did not answer: neither says the app
-			// is crashing, and neither says it has stopped.
-			continue
-		}
-		// The version the cluster is running may be a deploy's that never
-		// became active: a redeploy whose new version could not start. It
-		// never served, and its deploy has said it failed, so it is not an
-		// app that started crashing.
-		serving := status.ReleaseID == "" || status.ReleaseID == r.ActiveReleaseID.String()
-		failing := serving && status.Phase == orchestrator.PhaseFailing
-		changed, err := s.q.SetAppFailing(ctx, dbgen.SetAppFailingParams{
-			AppID: r.ID, OwnerID: r.OwnerID, Failing: failing,
-		})
-		if err != nil {
-			// No row: it was already recorded as it is. Anything else is a
-			// fault worth a line, and the next look tries again.
-			if !errors.Is(err, pgx.ErrNoRows) {
-				s.log.Warn("record whether an app is failing", slog.String("error", err.Error()))
+		_ = s.guard.Each(ctx, "crash watch", r.Name, func() error {
+			status, err := s.orch.AppStatus(ctx, orchestrator.Ref{
+				Owner: orchestrator.OwnerID(r.OwnerID), Namespace: r.Namespace, Name: r.Name,
+			})
+			if err != nil {
+				// Not there, or the cluster did not answer: neither says the app
+				// is crashing, and neither says it has stopped.
+				return nil
 			}
-			continue
-		}
-		if !changed.Failing {
-			continue
-		}
-		var project uuid.UUID
-		if r.ProjectID.Valid {
-			project = uuid.UUID(r.ProjectID.Bytes)
-		}
-		msg := status.Message
-		if status.Reason != "" && msg != "" {
-			msg = status.Reason + ": " + msg
-		}
-		s.Emit(ctx, app.Event{
-			Kind: app.EventAppCrashed, OwnerID: r.OwnerID, ProjectID: project,
-			AppID: r.ID, AppName: r.Name, Message: msg, At: time.Now(),
+			// The version the cluster is running may be a deploy's that never
+			// became active: a redeploy whose new version could not start. It
+			// never served, and its deploy has said it failed, so it is not an
+			// app that started crashing.
+			serving := status.ReleaseID == "" || status.ReleaseID == r.ActiveReleaseID.String()
+			failing := serving && status.Phase == orchestrator.PhaseFailing
+			changed, err := s.q.SetAppFailing(ctx, dbgen.SetAppFailingParams{
+				AppID: r.ID, OwnerID: r.OwnerID, Failing: failing,
+			})
+			if err != nil {
+				// No row: it was already recorded as it is. Anything else is a
+				// fault worth a line, and the next look tries again.
+				if !errors.Is(err, pgx.ErrNoRows) {
+					s.log.Warn("record whether an app is failing", slog.String("error", err.Error()))
+				}
+				return nil
+			}
+			if !changed.Failing {
+				return nil
+			}
+			var project uuid.UUID
+			if r.ProjectID.Valid {
+				project = uuid.UUID(r.ProjectID.Bytes)
+			}
+			msg := status.Message
+			if status.Reason != "" && msg != "" {
+				msg = status.Reason + ": " + msg
+			}
+			s.Emit(ctx, app.Event{
+				Kind: app.EventAppCrashed, OwnerID: r.OwnerID, ProjectID: project,
+				AppID: r.ID, AppName: r.Name, Message: msg, At: time.Now(),
+			})
+			return nil
 		})
 	}
 }

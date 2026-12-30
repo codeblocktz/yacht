@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 )
 
@@ -33,6 +34,15 @@ type Retirer struct {
 	nr   orchestrator.NodeRetirer
 	log  *slog.Logger
 	now  func() time.Time
+
+	guard guard.Guard
+}
+
+// Guarded has g run each node's step, so whoever g tells of a panic hears of
+// one here.
+func (r *Retirer) Guarded(g guard.Guard) *Retirer {
+	r.guard = g
+	return r
 }
 
 // For returns a Retirer when the orchestrator can both manage nodes and move
@@ -46,7 +56,7 @@ func For(orch orchestrator.Orchestrator, log *slog.Logger) (*Retirer, bool) {
 	if !ok {
 		return nil, false
 	}
-	return &Retirer{orch: orch, nm: nm, nr: nr, log: log, now: time.Now}, true
+	return &Retirer{orch: orch, nm: nm, nr: nr, log: log, now: time.Now, guard: guard.Guard{Log: log}}, true
 }
 
 // NoRoomError is a refusal to start: the rest of the cluster cannot hold what
@@ -174,6 +184,7 @@ func (r *Retirer) Run(ctx context.Context) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
+		guard.Alive(ctx, interval)
 		r.pass(ctx)
 		select {
 		case <-ctx.Done():
@@ -195,7 +206,10 @@ func (r *Retirer) pass(ctx context.Context) {
 		if n.RetiringSince.IsZero() {
 			continue
 		}
-		if _, err := r.Step(ctx, n.Name); err != nil && ctx.Err() == nil {
+		if err := r.guard.Each(ctx, "node retirement", n.Name, func() error {
+			_, err := r.Step(ctx, n.Name)
+			return err
+		}); err != nil && ctx.Err() == nil {
 			r.log.Warn("retire: step", slog.String("node", n.Name), slog.String("error", err.Error()))
 		}
 	}

@@ -381,39 +381,57 @@ func (s *Service) admitPendingPushes(ctx context.Context) error {
 		if s.pushBackoff.waiting(a.ID) {
 			continue
 		}
-		// A push refused now is dropped, with the reason as the app's last
-		// delivery: left queued it would be refused again every pass. One the
-		// wrapper could not decide on waits, longer each time, so a hook that
-		// is down is not asked about it twice a second.
-		req := admitRequest(a, AdmitQueuedPush)
-		req.ActorKind, req.Revision = "webhook", row.PendingRevision
-		actx, err := s.askAdmission(ctx, req)
-		if refusal, ok := isRefusal(err); ok {
-			s.dropQueuedPush(ctx, a, row.PendingRevision, refusedDelivery(refusal))
-			continue
-		} else if err != nil {
+		err := s.guard.Each(ctx, "deploy admission", a.Name, func() error {
+			return s.admitPendingPush(ctx, a, row.PendingRevision)
+		})
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			// Its own trouble: it waits, longer each time, and the pushes
+			// behind it have their turn.
 			s.pushBackoff.failed(a.ID)
-			continue
+			s.log.Warn("could not admit a waiting push", slog.String("app", a.Name),
+				slog.String("error", err.Error()))
 		}
-		s.pushBackoff.cleared(a.ID)
-		err = s.admitPush(actx, a, row.PendingRevision)
-		switch {
-		case errors.Is(err, ErrOperationInFlight):
-			// Somebody deployed in between. Still waiting; next pass.
-			continue
-		case err != nil:
-			return err
-		}
-		result := fmt.Sprintf("Deploying %s, which waited for the deploy before it.", row.PendingRevision)
-		if recErr := s.q.RecordHookDelivery(ctx, dbgen.RecordHookDeliveryParams{
-			AppID: a.ID, OwnerID: a.OwnerID, Result: result,
-		}); recErr != nil {
-			s.log.Warn("record webhook delivery", slog.String("app", a.Name),
-				slog.String("error", recErr.Error()))
-		}
-		s.log.Info("waiting push admitted", slog.String("app", a.Name),
-			slog.String("revision", row.PendingRevision))
 	}
+	return nil
+}
+
+// admitPendingPush admits, drops or leaves waiting one app's push.
+func (s *Service) admitPendingPush(ctx context.Context, a App, revision string) error {
+	// A push refused now is dropped, with the reason as the app's last
+	// delivery: left queued it would be refused again every pass. One the
+	// wrapper could not decide on waits, longer each time, so a hook that
+	// is down is not asked about it twice a second.
+	req := admitRequest(a, AdmitQueuedPush)
+	req.ActorKind, req.Revision = "webhook", revision
+	actx, err := s.askAdmission(ctx, req)
+	if refusal, ok := isRefusal(err); ok {
+		s.dropQueuedPush(ctx, a, revision, refusedDelivery(refusal))
+		return nil
+	} else if err != nil {
+		s.pushBackoff.failed(a.ID)
+		return nil
+	}
+	s.pushBackoff.cleared(a.ID)
+	err = s.admitPush(actx, a, revision)
+	switch {
+	case errors.Is(err, ErrOperationInFlight):
+		// Somebody deployed in between. Still waiting; next pass.
+		return nil
+	case err != nil:
+		return err
+	}
+	result := fmt.Sprintf("Deploying %s, which waited for the deploy before it.", revision)
+	if recErr := s.q.RecordHookDelivery(ctx, dbgen.RecordHookDeliveryParams{
+		AppID: a.ID, OwnerID: a.OwnerID, Result: result,
+	}); recErr != nil {
+		s.log.Warn("record webhook delivery", slog.String("app", a.Name),
+			slog.String("error", recErr.Error()))
+	}
+	s.log.Info("waiting push admitted", slog.String("app", a.Name),
+		slog.String("revision", revision))
 	return nil
 }
 

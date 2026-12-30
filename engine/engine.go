@@ -283,8 +283,14 @@ type (
 	// Guard runs background work so a panic in it ends that work and not the
 	// process; Panic is what it tells of one. See Engine.Guard.
 	Guard = guard.Guard
+	// Stuck is what a Guard tells of a loop that has gone quiet. See Alive.
+	Stuck = guard.Stuck
 	Panic = guard.Panic
 )
+
+// Alive is called by a loop a Guard runs, at the top of each pass, with how
+// long until the next: a loop that stops calling it is reported as stuck.
+func Alive(ctx context.Context, every time.Duration) { guard.Alive(ctx, every) }
 
 // ErrPanicked is what work a Guard ran once failed with, when it panicked.
 var ErrPanicked = guard.ErrPanicked
@@ -583,6 +589,11 @@ type Overrides struct {
 	// operators. The engine has already logged it, with its stack, and starts
 	// a loop again itself. Called off the work's path, so it may be slow.
 	OnPanic func(Panic)
+	// OnStuck is told of a loop that has gone quiet: it hangs, which is no
+	// panic, and only a restart of the process moves it. It is logged with
+	// where it hangs first. Called again each time it has been as long once
+	// more, on a goroutine of its own.
+	OnStuck func(Stuck)
 
 	// Admit is asked before every deploy the engine admits — by a person, a
 	// token, a Git host, a queued push, a pull request's environment, a
@@ -702,7 +713,7 @@ func New(ctx context.Context, cfg Config, ov Overrides) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{Config: cfg, Log: log, Pool: pool, Guard: Guard{Log: log, OnPanic: ov.OnPanic}}
+	e := &Engine{Config: cfg, Log: log, Pool: pool, Guard: Guard{Log: log, OnPanic: ov.OnPanic, OnStuck: ov.OnStuck}}
 	if ov.AfterMigrate != nil {
 		if err := ov.AfterMigrate(ctx, pool); err != nil {
 			pool.Close()
@@ -1174,7 +1185,7 @@ func (e *Engine) Start(ctx context.Context) {
 	// Proves claimed custom domains without anybody pressing anything. What a
 	// name resolves to is a fact any replica can look up.
 	loop("custom domains", domain.NewChecker(e.Pool, e.resolver, apps, log).
-		Reserving(apps.CustomDomainReservations).Run)
+		Reserving(apps.CustomDomainReservations).Guarded(e.Guard).Run)
 
 	// Gives each app its siblings' private names, and isolates its namespace
 	// to its project. Every replica may run it: what it writes is the same
@@ -1202,7 +1213,7 @@ func (e *Engine) Start(ctx context.Context) {
 	// has finished. Read from the cluster on every pass, so a retirement
 	// resumes after a restart and replicas make the same choice.
 	if r, ok := retire.For(e.Orchestrator, log); ok {
-		loop("node retirement", r.Run)
+		loop("node retirement", r.Guarded(e.Guard).Run)
 	}
 }
 

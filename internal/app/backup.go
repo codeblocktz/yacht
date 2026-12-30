@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -616,72 +617,80 @@ func (s *Service) settleBackups(ctx context.Context, appID uuid.UUID) {
 		if appID != uuid.Nil && row.AppID != appID {
 			continue
 		}
-		age := time.Since(row.StartedAt)
-		var status, reason string
-		var size int64
-		switch st, err := runner.JobState(ctx, row.AppNamespace, row.JobName); {
-		case err != nil:
-			s.log.Warn("read a backup job", slog.String("job", row.JobName), slog.String("error", err.Error()))
-			continue
-		case !st.Found:
-			// A Job is visible as soon as it is created, so one missing for a
-			// minute was never made or has been removed — by hand, or with
-			// its namespace.
-			if age < time.Minute {
-				continue
-			}
-			status, reason = BackupFailed, "the job running it is gone from the cluster"
-		case st.Done && st.Failed:
-			status, reason = BackupFailed, st.Reason
-		case st.Done:
-			status = BackupSucceeded
-			size, _ = strconv.ParseInt(strings.TrimSpace(st.Message), 10, 64)
-		case age > backupDeadline+10*time.Minute:
-			status, reason = BackupFailed, "it ran past its deadline"
-		default:
-			continue
-		}
-		n, err := s.q.FinishDatabaseBackup(ctx, dbgen.FinishDatabaseBackupParams{
-			ID: row.ID, Status: status, SizeBytes: size, Error: reason,
+		_ = s.guard.Each(ctx, "database backups", row.AppName, func() error {
+			s.settleBackup(ctx, runner, row)
+			return nil
 		})
-		if err != nil {
-			s.log.Error("record a backup's outcome", slog.String("error", err.Error()))
-			continue
+	}
+}
+
+// settleBackup records how one backup ended, if it has.
+func (s *Service) settleBackup(ctx context.Context, runner orchestrator.JobRunner, row dbgen.ListRunningDatabaseBackupsRow) {
+	age := time.Since(row.StartedAt)
+	var status, reason string
+	var size int64
+	switch st, err := runner.JobState(ctx, row.AppNamespace, row.JobName); {
+	case err != nil:
+		s.log.Warn("read a backup job", slog.String("job", row.JobName), slog.String("error", err.Error()))
+		return
+	case !st.Found:
+		// A Job is visible as soon as it is created, so one missing for a
+		// minute was never made or has been removed — by hand, or with
+		// its namespace.
+		if age < time.Minute {
+			return
 		}
-		if n == 0 {
-			// Another engine process settled it first.
-			continue
+		status, reason = BackupFailed, "the job running it is gone from the cluster"
+	case st.Done && st.Failed:
+		status, reason = BackupFailed, st.Reason
+	case st.Done:
+		status = BackupSucceeded
+		size, _ = strconv.ParseInt(strings.TrimSpace(st.Message), 10, 64)
+	case age > backupDeadline+10*time.Minute:
+		status, reason = BackupFailed, "it ran past its deadline"
+	default:
+		return
+	}
+	n, err := s.q.FinishDatabaseBackup(ctx, dbgen.FinishDatabaseBackupParams{
+		ID: row.ID, Status: status, SizeBytes: size, Error: reason,
+	})
+	if err != nil {
+		s.log.Error("record a backup's outcome", slog.String("error", err.Error()))
+		return
+	}
+	if n == 0 {
+		// Another engine process settled it first.
+		return
+	}
+	if row.JobName != "" {
+		if err := runner.DeleteJob(ctx, row.AppNamespace, row.JobName); err != nil {
+			s.log.Warn("clean up a backup job", slog.String("job", row.JobName), slog.String("error", err.Error()))
 		}
-		if row.JobName != "" {
-			if err := runner.DeleteJob(ctx, row.AppNamespace, row.JobName); err != nil {
-				s.log.Warn("clean up a backup job", slog.String("job", row.JobName), slog.String("error", err.Error()))
-			}
+	}
+	if status == BackupFailed {
+		s.log.Warn("database "+row.Kind+" "+status,
+			slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
+			slog.String("trigger", row.Trigger), slog.String("reason", reason))
+		if row.Kind == BackupKindBackup && row.Trigger == BackupScheduled {
+			s.notifyBackupFailed(ctx, BackupFailure{
+				AppName: row.AppName, OwnerID: row.OwnerID, Trigger: row.Trigger,
+				Reason: reason, StartedAt: row.StartedAt,
+			})
 		}
-		if status == BackupFailed {
-			s.log.Warn("database "+row.Kind+" "+status,
-				slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
-				slog.String("trigger", row.Trigger), slog.String("reason", reason))
-			if row.Kind == BackupKindBackup && row.Trigger == BackupScheduled {
-				s.notifyBackupFailed(ctx, BackupFailure{
-					AppName: row.AppName, OwnerID: row.OwnerID, Trigger: row.Trigger,
-					Reason: reason, StartedAt: row.StartedAt,
-				})
-			}
-		} else {
-			s.log.Info("database "+row.Kind+" "+status,
-				slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
-				slog.String("reason", reason))
-		}
-		if status == BackupSucceeded && row.Kind == BackupKindBackup && row.Trigger == BackupScheduled {
-			s.pruneScheduled(ctx, row.OwnerID, row.AppName)
-		}
-		// Only the process whose FinishDatabaseBackup changed the row is
-		// here, so an update waiting on a backup deploys once.
-		if row.Trigger == BackupBeforeUpdate && row.UpdateImage != "" {
-			s.afterUpdateBackup(ctx, row.OwnerID, row.AppName, DatabaseUpdate{
-				Image: row.UpdateImage, Label: row.UpdateLabel,
-			}, status, reason)
-		}
+	} else {
+		s.log.Info("database "+row.Kind+" "+status,
+			slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
+			slog.String("reason", reason))
+	}
+	if status == BackupSucceeded && row.Kind == BackupKindBackup && row.Trigger == BackupScheduled {
+		s.pruneScheduled(ctx, row.OwnerID, row.AppName)
+	}
+	// Only the process whose FinishDatabaseBackup changed the row is
+	// here, so an update waiting on a backup deploys once.
+	if row.Trigger == BackupBeforeUpdate && row.UpdateImage != "" {
+		s.afterUpdateBackup(ctx, row.OwnerID, row.AppName, DatabaseUpdate{
+			Image: row.UpdateImage, Label: row.UpdateLabel,
+		}, status, reason)
 	}
 }
 
@@ -724,6 +733,7 @@ func (s *Service) RunBackupScheduler(ctx context.Context) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
+		guard.Alive(ctx, interval)
 		s.settleBackups(ctx, uuid.Nil)
 		s.startDueBackups(ctx)
 		select {
@@ -741,13 +751,16 @@ func (s *Service) startDueBackups(ctx context.Context) {
 		return
 	}
 	for _, d := range due {
-		a, err := s.Get(ctx, d.OwnerID, d.Name)
-		if err != nil {
-			continue
-		}
-		if _, err := s.startBackup(ctx, a, BackupScheduled, "", nil); err != nil && !errors.Is(err, ErrBackupRunning) {
-			s.log.Warn("start a scheduled backup", slog.String("app", d.Name), slog.String("error", err.Error()))
-		}
+		_ = s.guard.Each(ctx, "database backups", d.Name, func() error {
+			a, err := s.Get(ctx, d.OwnerID, d.Name)
+			if err != nil {
+				return nil
+			}
+			if _, err := s.startBackup(ctx, a, BackupScheduled, "", nil); err != nil && !errors.Is(err, ErrBackupRunning) {
+				s.log.Warn("start a scheduled backup", slog.String("app", d.Name), slog.String("error", err.Error()))
+			}
+			return nil
+		})
 	}
 }
 

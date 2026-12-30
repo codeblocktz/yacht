@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -47,7 +48,9 @@ func (s *Service) ReconcileApps(ctx context.Context) error {
 		return fmt.Errorf("app: list apps for reconciliation: %w", err)
 	}
 	for _, row := range rows {
-		if err := s.reconcileApp(ctx, toApp(row)); err != nil {
+		if err := s.guard.Each(ctx, "app reconciler", row.Name, func() error {
+			return s.reconcileApp(ctx, toApp(row))
+		}); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -177,6 +180,7 @@ func (s *Service) RunAppReconciler(ctx context.Context) {
 	tick := time.NewTicker(AppReconcileInterval)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, AppReconcileInterval)
 		if err := s.ReconcileApps(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Warn("app reconciliation paused", slog.String("error", err.Error()))
 		}

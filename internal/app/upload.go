@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
 
@@ -286,6 +287,7 @@ func (s *Service) RunUploadJanitor(ctx context.Context) {
 	tick := time.NewTicker(10 * time.Minute)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, 10*time.Minute)
 		n, err := s.q.PurgeStaleSourceUploads(ctx, time.Now().Add(-uploadKeep))
 		if err != nil && ctx.Err() == nil {
 			s.log.Warn("drop stale uploads", slog.String("error", err.Error()))

@@ -89,3 +89,67 @@ func guarded(n ast.Node) (yes bool) {
 	})
 	return yes
 }
+
+// quiet is the loops that need not say they are alive: nothing Start runs.
+var quiet = map[string]string{}
+
+// A loop that never says it is Alive can hang and nobody hears of it. One is
+// told by its shape: it goes round until its context ends.
+func TestEveryLoopSaysItIsAlive(t *testing.T) {
+	root := filepath.Join("..", "..")
+	found := 0
+	err := filepath.WalkDir(filepath.Join(root, "internal"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") ||
+			strings.Contains(filepath.ToSlash(path), "internal/guard/") {
+			return err
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			// A job's loop has nothing to answer, and one that waits for
+			// something in particular does.
+			if !ok || fn.Body == nil || fn.Type.Results != nil || !fn.Name.IsExported() || !goesRoundUntilDone(fn.Body) {
+				continue
+			}
+			found++
+			if where := filepath.ToSlash(rel) + " " + fn.Name.Name; !says(fn.Body, "Alive") && quiet[where] == "" {
+				t.Errorf("%s: %s can hang unnoticed — call guard.Alive at the top of each pass", fset.Position(fn.Pos()), fn.Name.Name)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found < 14 {
+		t.Errorf("found %d loops, and there are at least 14: this test no longer knows one when it sees it", found)
+	}
+}
+
+func goesRoundUntilDone(body ast.Node) (yes bool) {
+	ast.Inspect(body, func(n ast.Node) bool {
+		if f, ok := n.(*ast.ForStmt); ok && f.Cond == nil && says(f.Body, "Done") {
+			yes = true
+		}
+		return !yes
+	})
+	return yes
+}
+
+// says is whether anything in n calls a function or method of that name.
+func says(n ast.Node, name string) (yes bool) {
+	ast.Inspect(n, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == name {
+				yes = true
+			}
+		}
+		return !yes
+	})
+	return yes
+}
