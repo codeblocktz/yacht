@@ -125,6 +125,9 @@ func (o *Orchestrator) cronJob(spec orchestrator.AppSpec) (*batchv1ac.CronJobApp
 			},
 			volumeSources(spec)...,
 		)...)
+	if inits := o.netpolWaitInit(); len(inits) > 0 {
+		podSpec = podSpec.WithInitContainers(inits...)
+	}
 	podSpec = placeInPool(podSpec, spec.Pool)
 	podSpec = placeInRegion(podSpec, spec.Region)
 

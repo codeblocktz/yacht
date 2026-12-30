@@ -402,3 +402,84 @@ func TestPostgresBackupWaitScriptRetriesThenFallsThrough(t *testing.T) {
 		}
 	})
 }
+
+func TestAFailedScheduledBackupRetriesAfterCooldownAndAlerts(t *testing.T) {
+	var alerts []BackupFailure
+	s, orch, id := backupService(t, func(o *Options) {
+		o.OnBackupFailed = func(_ context.Context, f BackupFailure) {
+			alerts = append(alerts, f)
+		}
+	})
+	ctx := context.Background()
+	if _, err := createAndDeploy(t, s, ctx, id, CreateInput{Source: SourcePostgres, Name: "pg"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBackupSchedule(ctx, id, "pg", true); err != nil {
+		t.Fatal(err)
+	}
+
+	failRunning := func(reason string) {
+		t.Helper()
+		for name := range orch.jobs {
+			if st := orch.states[name]; st.Found && !st.Done {
+				orch.finish(name, orchestrator.JobState{Failed: true, Reason: reason})
+			}
+		}
+		s.settleBackups(ctx, [16]byte{})
+	}
+
+	// Three failed attempts separated by the 1-hour cooldown, each alerting once.
+	for attempt := 1; attempt <= 3; attempt++ {
+		s.startDueBackups(ctx)
+		over, _ := s.Backups(ctx, id, "pg")
+		if !over.Running {
+			t.Fatalf("attempt %d: expected scheduled backup to start", attempt)
+		}
+		failRunning("the dump step exited 1: transient failure")
+		if len(alerts) != attempt {
+			t.Fatalf("attempt %d: got %d alerts, want %d", attempt, len(alerts), attempt)
+		}
+		if alerts[attempt-1].AppName != "pg" || alerts[attempt-1].OwnerID != id ||
+			!strings.Contains(alerts[attempt-1].Reason, "transient failure") {
+			t.Errorf("alert[%d] = %+v", attempt-1, alerts[attempt-1])
+		}
+
+		// Immediately after failing, the 1-hour cooldown holds back the retry.
+		s.startDueBackups(ctx)
+		if over, _ := s.Backups(ctx, id, "pg"); over.Running {
+			t.Fatalf("attempt %d: retried before cooldown elapsed", attempt)
+		}
+
+		// Advance past the 1-hour cooldown.
+		if _, err := s.pool.Exec(ctx,
+			`UPDATE database_backups SET started_at = started_at - interval '61 minutes'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// After 3 failures in the last day, no 4th attempt starts even past the cooldown.
+	s.startDueBackups(ctx)
+	if over, _ := s.Backups(ctx, id, "pg"); over.Running {
+		t.Fatal("started a 4th scheduled backup after hitting the 3-failure daily cap")
+	}
+
+	// The next day, the schedule tries again and succeeds.
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE database_backups SET started_at = started_at - interval '1 day'`); err != nil {
+		t.Fatal(err)
+	}
+	s.startDueBackups(ctx)
+	over, _ := s.Backups(ctx, id, "pg")
+	if !over.Running {
+		t.Fatal("next day: expected scheduled backup to start")
+	}
+	for name := range orch.jobs {
+		if st := orch.states[name]; st.Found && !st.Done {
+			orch.finish(name, orchestrator.JobState{Message: "4096"})
+		}
+	}
+	s.settleBackups(ctx, [16]byte{})
+	if len(alerts) != 3 {
+		t.Errorf("a succeeded backup sent an alert: got %d alerts, want 3", len(alerts))
+	}
+}

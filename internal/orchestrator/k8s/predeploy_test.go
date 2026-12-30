@@ -39,7 +39,7 @@ func TestThePreDeployJobRunsTheReleaseAsTheAppDoes(t *testing.T) {
 	req := orchestrator.PreDeployRequest{App: spec, Command: "bin/migrate"}
 	name := preDeployJobName(spec)
 
-	desired, err := preDeployJob(name, req, name+"-env", 10*time.Minute)
+	desired, err := o.preDeployJob(name, req, name+"-env", 10*time.Minute)
 	if err != nil {
 		t.Fatalf("preDeployJob: %v", err)
 	}
@@ -88,6 +88,11 @@ func TestThePreDeployJobRunsTheReleaseAsTheAppDoes(t *testing.T) {
 		}
 	}
 
+	if len(pod.InitContainers) != 1 || pod.InitContainers[0].Name != netpolWaitContainer ||
+		pod.InitContainers[0].SecurityContext == nil || pod.InitContainers[0].SecurityContext.RunAsUser == nil ||
+		*pod.InitContainers[0].SecurityContext.RunAsUser != netpolWaitUID {
+		t.Errorf("initContainers = %+v, want %s running as non-root uid %d", pod.InitContainers, netpolWaitContainer, netpolWaitUID)
+	}
 	if len(pod.Containers) != 1 {
 		t.Fatalf("got %d containers, want 1", len(pod.Containers))
 	}
@@ -234,5 +239,30 @@ func finishPreDeploy(
 			return
 		case <-time.After(20 * time.Millisecond):
 		}
+	}
+}
+
+func TestPreDeployAndCronOmitWaitInitWhenIsolationOff(t *testing.T) {
+	o, _ := testOrchestrator(t)
+	o.WithIsolation(orchestrator.Isolation{Mode: orchestrator.IsolationOff})
+
+	spec := preDeploySpec()
+	job, err := o.preDeployJob(preDeployJobName(spec), orchestrator.PreDeployRequest{
+		App: spec, Command: "bin/migrate",
+	}, "", 5*time.Minute)
+	if err != nil {
+		t.Fatalf("preDeployJob: %v", err)
+	}
+	if len(job.Spec.Template.Spec.InitContainers) != 0 {
+		t.Errorf("preDeploy initContainers = %+v, want none when isolation is off", job.Spec.Template.Spec.InitContainers)
+	}
+
+	spec.Schedule = "0 3 * * *"
+	cj, err := o.cronJob(spec)
+	if err != nil {
+		t.Fatalf("cronJob: %v", err)
+	}
+	if len(cj.Spec.JobTemplate.Spec.Template.Spec.InitContainers) != 0 {
+		t.Errorf("cronJob initContainers = %+v, want none when isolation is off", cj.Spec.JobTemplate.Spec.Template.Spec.InitContainers)
 	}
 }

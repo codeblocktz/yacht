@@ -100,6 +100,16 @@ type Backup struct {
 	FinishedAt *time.Time
 }
 
+// BackupFailure describes a scheduled database backup that did not succeed,
+// handed to Options.OnBackupFailed so the platform can alert operators.
+type BackupFailure struct {
+	AppName   string
+	OwnerID   string
+	Trigger   string
+	Reason    string
+	StartedAt time.Time
+}
+
 // BackupOverview is what the Backups tab shows.
 type BackupOverview struct {
 	// Supported is false, with Because saying why, for a database the engine
@@ -289,7 +299,7 @@ func (s *Service) startBackup(ctx context.Context, a App, trigger, actor string,
 		b.ObjectKey = s.opts.BackupS3.Key(a.Namespace + "/" + a.Name + "/" + file)
 		put, err := s.opts.BackupS3.Presign("PUT", b.ObjectKey, backupURLLifetime, time.Now())
 		if err != nil {
-			return s.failBackup(ctx, b, err)
+			return s.failBackup(ctx, a, b, err)
 		}
 		job.ScratchPath = backupScratch
 		job.SecretEnv = map[string]string{"UPLOAD_URL": put}
@@ -316,11 +326,11 @@ func (s *Service) startBackup(ctx context.Context, a App, trigger, actor string,
 	if err := s.q.SetDatabaseBackupJob(ctx, dbgen.SetDatabaseBackupJobParams{
 		ID: b.ID, JobName: job.Name, ObjectKey: b.ObjectKey,
 	}); err != nil {
-		return s.failBackup(ctx, b, err)
+		return s.failBackup(ctx, a, b, err)
 	}
 	b.Status = BackupRunning
 	if err := runner.RunJob(ctx, job); err != nil {
-		return s.failBackup(ctx, b, err)
+		return s.failBackup(ctx, a, b, err)
 	}
 	s.log.Info("database backup started",
 		slog.String("app", a.Name), slog.String("owner", a.OwnerID),
@@ -374,7 +384,7 @@ func (s *Service) RestoreBackup(ctx context.Context, ownerID, name string, id uu
 	case BackupInS3:
 		get, err := s.opts.BackupS3.Presign("GET", src.ObjectKey, backupURLLifetime, time.Now())
 		if err != nil {
-			_, err = s.failBackup(ctx, r, err)
+			_, err = s.failBackup(ctx, a, r, err)
 			return err
 		}
 		job.ScratchPath = backupScratch
@@ -396,11 +406,11 @@ func (s *Service) RestoreBackup(ctx context.Context, ownerID, name string, id uu
 	if err := s.q.SetDatabaseBackupJob(ctx, dbgen.SetDatabaseBackupJobParams{
 		ID: r.ID, JobName: job.Name, ObjectKey: src.ObjectKey,
 	}); err != nil {
-		_, err = s.failBackup(ctx, r, err)
+		_, err = s.failBackup(ctx, a, r, err)
 		return err
 	}
 	if err := runner.RunJob(ctx, job); err != nil {
-		_, err = s.failBackup(ctx, r, err)
+		_, err = s.failBackup(ctx, a, r, err)
 		return err
 	}
 	s.log.Info("database restore started",
@@ -565,13 +575,29 @@ func withWait(wait, cmd string) string {
 	return wait + "; " + cmd
 }
 
-func (s *Service) failBackup(ctx context.Context, b Backup, cause error) (Backup, error) {
+func (s *Service) failBackup(ctx context.Context, a App, b Backup, cause error) (Backup, error) {
 	if _, err := s.q.FinishDatabaseBackup(ctx, dbgen.FinishDatabaseBackupParams{
 		ID: b.ID, Status: BackupFailed, Error: cause.Error(),
 	}); err != nil {
 		s.log.Error("record a backup that could not start", slog.String("error", err.Error()))
 	}
+	if b.Kind == BackupKindBackup && b.Trigger == BackupScheduled {
+		s.log.Warn("database backup failed to start",
+			slog.String("app", a.Name), slog.String("owner", a.OwnerID),
+			slog.String("reason", cause.Error()))
+		s.notifyBackupFailed(ctx, BackupFailure{
+			AppName: a.Name, OwnerID: a.OwnerID, Trigger: b.Trigger,
+			Reason: cause.Error(), StartedAt: b.StartedAt,
+		})
+	}
 	return Backup{}, cause
+}
+
+func (s *Service) notifyBackupFailed(ctx context.Context, f BackupFailure) {
+	if s.opts.OnBackupFailed == nil {
+		return
+	}
+	s.opts.OnBackupFailed(ctx, f)
 }
 
 // settleBackups records the outcome of every running job that has finished:
@@ -631,9 +657,21 @@ func (s *Service) settleBackups(ctx context.Context, appID uuid.UUID) {
 				s.log.Warn("clean up a backup job", slog.String("job", row.JobName), slog.String("error", err.Error()))
 			}
 		}
-		s.log.Info("database "+row.Kind+" "+status,
-			slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
-			slog.String("reason", reason))
+		if status == BackupFailed {
+			s.log.Warn("database "+row.Kind+" "+status,
+				slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
+				slog.String("trigger", row.Trigger), slog.String("reason", reason))
+			if row.Kind == BackupKindBackup && row.Trigger == BackupScheduled {
+				s.notifyBackupFailed(ctx, BackupFailure{
+					AppName: row.AppName, OwnerID: row.OwnerID, Trigger: row.Trigger,
+					Reason: reason, StartedAt: row.StartedAt,
+				})
+			}
+		} else {
+			s.log.Info("database "+row.Kind+" "+status,
+				slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
+				slog.String("reason", reason))
+		}
 		if status == BackupSucceeded && row.Kind == BackupKindBackup && row.Trigger == BackupScheduled {
 			s.pruneScheduled(ctx, row.OwnerID, row.AppName)
 		}

@@ -52,6 +52,9 @@ func TestAScheduleRunsTheAppAsACronJob(t *testing.T) {
 		t.Errorf("backoffLimit = %v, want no retries for the never policy", job.BackoffLimit)
 	}
 	pod := job.Template.Spec
+	if len(pod.InitContainers) != 1 || pod.InitContainers[0].Name != netpolWaitContainer {
+		t.Errorf("initContainers = %+v, want %s when network isolation is on", pod.InitContainers, netpolWaitContainer)
+	}
 	c := pod.Containers[0]
 	if want := []string{"/bin/sh", "-c", "bin/report"}; !slices.Equal(c.Command, want) {
 		t.Errorf("command = %v, want the start command", c.Command)

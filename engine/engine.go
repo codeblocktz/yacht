@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -835,12 +836,41 @@ func (e *Engine) compose(ctx context.Context, ov Overrides, version string) erro
 		sourceFetch = base + web.APIPrefix + "/build-sources"
 	}
 
+	var onBackupFailed func(context.Context, app.BackupFailure)
+	if len(cfg.Operators) > 0 && cfg.MailTransport() != "log" && e.Mailer != nil {
+		operators := slices.Clone(cfg.Operators)
+		baseURL := strings.TrimRight(cfg.BaseURL, "/")
+		onBackupFailed = func(ctx context.Context, f app.BackupFailure) {
+			reason := cmp.Or(strings.TrimSpace(f.Reason), "unknown error")
+			var body strings.Builder
+			fmt.Fprintf(&body, "The scheduled daily backup for database %q (team %s) failed.\n\n", f.AppName, f.OwnerID)
+			fmt.Fprintf(&body, "Reason:\n%s\n\n", reason)
+			body.WriteString("The scheduler will retry automatically in 1 hour (up to 3 attempts per day).")
+			msg := notify.Message{
+				Subject:  "Scheduled database backup failed: " + f.AppName,
+				TextBody: body.String(),
+				Reason:   "you are listed as an operator for this install",
+			}
+			if baseURL != "" {
+				msg.Action = &notify.Action{Label: "Open dashboard", URL: baseURL}
+			}
+			for _, to := range operators {
+				msg.To = to
+				if err := e.Mailer.Send(ctx, msg); err != nil {
+					log.Warn("notify operator of failed backup",
+						slog.String("to", to), slog.String("app", f.AppName), slog.String("error", err.Error()))
+				}
+			}
+		}
+	}
+
 	platformZones, platformNames := cfg.PlatformHosts()
 	e.Apps = app.NewService(e.Pool, e.Orchestrator, log, app.Options{
 		Outbound:            outbound,
 		BackupS3:            backups,
 		Buckets:             buckets,
 		BackupToolImage:     cfg.BackupToolImage,
+		OnBackupFailed:      onBackupFailed,
 		Builder:             builder,
 		Images:              images,
 		Manifests:           manifests,

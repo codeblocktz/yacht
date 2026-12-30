@@ -105,7 +105,7 @@ func (o *Orchestrator) PreDeploy(
 		defer func() { o.deletePreDeploySecret(context.WithoutCancel(ctx), spec.Namespace, secret) }()
 	}
 
-	desired, err := preDeployJob(name, req, secret, timeout)
+	desired, err := o.preDeployJob(name, req, secret, timeout)
 	if err != nil {
 		return orchestrator.PreDeployResult{}, err
 	}
@@ -176,7 +176,7 @@ func preDeployLabels(spec orchestrator.AppSpec) map[string]string {
 // cannot drift apart: a hardening added to the app reaches its pre-deploy
 // command with it, and the namespace's "restricted" admission never sees a
 // pod it would refuse.
-func preDeployJob(
+func (o *Orchestrator) preDeployJob(
 	name string, req orchestrator.PreDeployRequest, secret string, timeout time.Duration,
 ) (*batchv1ac.JobApplyConfiguration, error) {
 	spec := req.App
@@ -208,6 +208,9 @@ func preDeployJob(
 			},
 			volumeSources(spec)...,
 		)...)
+	if inits := o.netpolWaitInit(); len(inits) > 0 {
+		podSpec = podSpec.WithInitContainers(inits...)
+	}
 	// Where the app runs, because that is where its database is reachable
 	// from: a migration run in another region would cross the world, or a
 	// network policy, to reach it.
@@ -333,7 +336,9 @@ func (o *Orchestrator) waitForPreDeploy(
 			if !ok {
 				return false, nil
 			}
-			for _, cs := range pod.Status.ContainerStatuses {
+			statuses := append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...),
+				pod.Status.ContainerStatuses...)
+			for _, cs := range statuses {
 				if reason, message, ok := containerCannotStart(cs, 0); ok {
 					result = orchestrator.PreDeployResult{
 						Reason: "could not start (" + strings.TrimSpace(reason+": "+message) + ")",

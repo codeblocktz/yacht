@@ -290,11 +290,12 @@ type Options struct {
 	// BackupS3 is where database backups are written; nil keeps them on a
 	// volume beside each database. BackupToolImage uploads and downloads
 	// them, DefaultBackupToolImage when empty, and BackupCheckInterval is how
-	// often finished backup jobs are settled and due ones started. See
-	// backup.go.
+	// often finished backup jobs are settled and due ones started. OnBackupFailed
+	// is called once when a scheduled backup fails. See backup.go.
 	BackupS3            *backup.S3
 	BackupToolImage     string
 	BackupCheckInterval time.Duration
+	OnBackupFailed      func(ctx context.Context, failure BackupFailure)
 
 	// Keeper seals secret variables. Left nil, secrets are refused rather than
 	// stored readable — a protection somebody asked for and did not get is
