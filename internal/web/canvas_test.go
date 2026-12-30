@@ -216,11 +216,11 @@ func TestAnEmptyProjectHasAdd(t *testing.T) {
 
 // A first deploy has no workload to ask about until it is applied, and the
 // card said "Unknown" all the while it built and after it failed. Its
-// deployment says how it is going, and the card leads to that deployment's
-// logs.
+// deployment says how it is going, and the card still leads to the app's
+// service panel on the canvas so clicking it never drops the user onto a bare
+// log fragment.
 func TestACardWithNoWorkloadSaysHowItsFirstDeployIsGoing(t *testing.T) {
 	dep := uuid.New()
-	logs := "/apps/api/deployments/" + dep.String() + "/logs"
 	repo := app.Repo{URL: "https://github.com/acme/api.git"}
 	for _, tc := range []struct {
 		name  string
@@ -229,11 +229,11 @@ func TestACardWithNoWorkloadSaysHowItsFirstDeployIsGoing(t *testing.T) {
 		href  string
 	}{
 		{"building", app.App{Name: "api", Source: app.SourceGit, Repo: repo, Image: app.PendingImage,
-			LastDeploy: app.DeployRunning, LastDeployID: dep}, "Building", logs},
+			LastDeploy: app.DeployRunning, LastDeployID: dep}, "Building", "/apps/api"},
 		{"build failed", app.App{Name: "api", Source: app.SourceGit, Repo: repo, Image: app.PendingImage,
-			LastDeploy: app.DeployFailed, LastDeployID: dep}, "Failed", logs},
+			LastDeploy: app.DeployFailed, LastDeployID: dep}, "Failed", "/apps/api"},
 		{"image deploying", app.App{Name: "api", Source: app.SourceImage, Image: "nginx:1.27",
-			LastDeploy: app.DeployRunning, LastDeployID: dep}, "Deploying", logs},
+			LastDeploy: app.DeployRunning, LastDeployID: dep}, "Deploying", "/apps/api"},
 		{"never asked", app.App{Name: "api", Source: app.SourceImage, Image: "nginx:1.27"}, "Unknown", "/apps/api"},
 		{"running", app.App{Name: "api", Source: app.SourceImage, Image: "nginx:1.27", StatusKnown: true,
 			Status:     orchestrator.AppStatus{Phase: orchestrator.PhaseRunning},

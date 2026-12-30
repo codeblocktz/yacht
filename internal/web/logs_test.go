@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -23,10 +24,11 @@ var testDeployID = uuid.MustParse("11111111-2222-3333-4444-555555555555")
 // The distinction the empty views turn on is not what renders — it is whether
 // the cluster was read at all.
 type recordingLogs struct {
-	readLogs bool
-	stream   []string
-	build    *app.Build
-	http     *app.HTTPLogs
+	readLogs    bool
+	stream      []string
+	deployImage string
+	build       *app.Build
+	http        *app.HTTPLogs
 }
 
 func (l *recordingLogs) Logs(
@@ -41,7 +43,7 @@ func (l *recordingLogs) DeploymentLogs(
 ) (app.DeployLogs, error) {
 	l.readLogs = true
 	return app.DeployLogs{
-		Deployment: app.Deployment{ID: testDeployID, Status: app.DeployActive},
+		Deployment: app.Deployment{ID: testDeployID, Image: l.deployImage, Status: app.DeployActive},
 		Live:       true,
 	}, nil
 }
@@ -511,5 +513,48 @@ func TestTheAppLogShowsNoTerminalEscapes(t *testing.T) {
 	writeLogEvent(&b, orchestrator.LogLine{Text: "\x1b[1mbold\x1b[22m and \x1b]8;;https://x.test\x07link\x1b]8;;\x07"})
 	if got := b.String(); strings.Contains(got, "\x1b") || !strings.Contains(got, "data: bold and link\n") {
 		t.Errorf("the stream sends terminal escapes: %q", got)
+	}
+}
+
+// A direct browser navigation to a deployment's logs wraps the sheet in the
+// full dashboard layout instead of returning raw unstyled HTML; an HTMX
+// request still gets the bare fragment for the slide-over sheet.
+func TestDeployLogsWrapsDirectVisitAndKeepsHTMXFragment(t *testing.T) {
+	h := testServer(t, Options{Logs: &recordingLogs{}})
+	path := "/apps/web/deployments/" + testDeployID.String() + "/logs"
+
+	direct := get(t, h, path).Body.String()
+	for _, want := range []string{"<!doctype html>", `id="deploy-log-panel"`, `href="/apps/web"`} {
+		if !strings.Contains(direct, want) {
+			t.Errorf("direct deploy logs page missing %q", want)
+		}
+	}
+
+	req, err := http.NewRequest(http.MethodGet, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("HX-Request", "true")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	frag := rec.Body.String()
+	if strings.Contains(frag, "<!doctype html>") {
+		t.Error("HTMX deploy logs request returned a full HTML document instead of a fragment")
+	}
+	if !strings.Contains(frag, "Deploy logs") {
+		t.Error("HTMX deploy logs fragment missing tab strip")
+	}
+}
+
+// While a deployment's image is still pending (building), opening its logs
+// without an explicit ?view= defaults straight to Build logs.
+func TestDeployLogsDefaultsToBuildWhileBuilding(t *testing.T) {
+	h := testServer(t, Options{Logs: &recordingLogs{
+		deployImage: app.PendingImage,
+		build:       &app.Build{Status: app.BuildRunning, Log: "Step 1/4: compiling\n"},
+	}})
+	body := get(t, h, "/apps/web/deployments/"+testDeployID.String()+"/logs").Body.String()
+	if !strings.Contains(body, "Step 1/4: compiling") {
+		t.Error("building deployment did not default to Build logs")
 	}
 }
