@@ -17,6 +17,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/codeblocktz/yacht/internal/app"
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/identity"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 )
@@ -311,8 +312,15 @@ func (c *consoleConn) relay(sess app.ConsoleSession, lim consoleLimits, log *slo
 	defer stopInput()
 	resize := make(chan orchestrator.TerminalSize, 1)
 
-	go c.readInput(ctx, cancel, lim, idle, typed, resize)
-	go c.keepAlive(ctx, lim.Ping)
+	g := guard.Guard{Log: log}
+	go func() {
+		// Nothing else notices the browser leaving, so a console whose input
+		// panicked is over.
+		if err := g.Once("console input", func() { c.readInput(ctx, cancel, lim, idle, typed, resize) }); err != nil {
+			cancel(err)
+		}
+	}()
+	g.Go("console keep-alive", func() { c.keepAlive(ctx, lim.Ping) })
 
 	c.send(consoleMessage{Type: "connected", Pod: sess.Pod(), Pods: sess.Pods()})
 	err := sess.Run(ctx, app.Terminal{Stdin: stdin, Stdout: c, Resize: resize})

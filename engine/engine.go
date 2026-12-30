@@ -45,6 +45,7 @@ import (
 	"github.com/codeblocktz/yacht/internal/disposable"
 	"github.com/codeblocktz/yacht/internal/domain"
 	"github.com/codeblocktz/yacht/internal/github"
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/identity"
 	"github.com/codeblocktz/yacht/internal/mailstatus"
 	"github.com/codeblocktz/yacht/internal/notify"
@@ -277,6 +278,16 @@ type (
 	Isolation     = orchestrator.Isolation
 	IsolationMode = orchestrator.IsolationMode
 )
+
+type (
+	// Guard runs background work so a panic in it ends that work and not the
+	// process; Panic is what it tells of one. See Engine.Guard.
+	Guard = guard.Guard
+	Panic = guard.Panic
+)
+
+// ErrPanicked is what work a Guard ran once failed with, when it panicked.
+var ErrPanicked = guard.ErrPanicked
 
 const (
 	RoleOwner  = account.RoleOwner
@@ -567,6 +578,12 @@ type Overrides struct {
 	// path; a hint, so the wrapper also reconciles from Engine.Routes.
 	Routes RouteObserver
 
+	// OnPanic is told of each panic in background work — a loop of Start's,
+	// a deploy, a wake, a webhook's delivery — for a wrapper that tells its
+	// operators. The engine has already logged it, with its stack, and starts
+	// a loop again itself. Called off the work's path, so it may be slow.
+	OnPanic func(Panic)
+
 	// Admit is asked before every deploy the engine admits — by a person, a
 	// token, a Git host, a queued push, a pull request's environment, a
 	// template — before anything is written for it and with no lock held.
@@ -632,6 +649,11 @@ type Engine struct {
 	Audit    *audit.Log
 	Webhooks *webhook.Service
 
+	// Guard runs background work so that a panic in it is logged, told to
+	// Overrides.OnPanic, and goes no further. A wrapper runs its own loops
+	// with it: go e.Guard.Loop(ctx, "invoices", run).
+	Guard Guard
+
 	resolver domain.Resolver
 	// egress counts what apps sent to the internet: the metrics store, or
 	// nil on an install without one.
@@ -680,7 +702,7 @@ func New(ctx context.Context, cfg Config, ov Overrides) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{Config: cfg, Log: log, Pool: pool}
+	e := &Engine{Config: cfg, Log: log, Pool: pool, Guard: Guard{Log: log, OnPanic: ov.OnPanic}}
 	if ov.AfterMigrate != nil {
 		if err := ov.AfterMigrate(ctx, pool); err != nil {
 			pool.Close()
@@ -825,7 +847,7 @@ func (e *Engine) compose(ctx context.Context, ov Overrides, version string) erro
 	if e.Keeper.Configured() {
 		e.Webhooks = webhook.New(e.Pool, e.Keeper, e.Orchestrator, log, webhook.Options{
 			BaseURL: cfg.BaseURL, Brand: cmp.Or(ov.WakerBrand, web.DefaultBrandName),
-			Outbound: outbound,
+			Outbound: outbound, OnPanic: ov.OnPanic,
 		})
 		events = e.Webhooks
 	}
@@ -894,6 +916,7 @@ func (e *Engine) compose(ctx context.Context, ov Overrides, version string) erro
 		DefaultRegion:       cfg.DefaultRegion,
 		Routes:              ov.Routes,
 		Admit:               ov.Admit,
+		OnPanic:             ov.OnPanic,
 		GitHub:              gh,
 		StageChanges:        cfg.StageChanges,
 		// The wrapper's product name, where an app reads what the
@@ -1106,76 +1129,80 @@ func (e *Engine) Waker() http.Handler { return e.Server.Waker() }
 // Start runs the engine's background work until ctx ends: the operation
 // worker that admits and executes deploys, the reconcilers, the domain
 // checker, and request logging. Every loop is safe to run in several
-// processes at once, so a wrapper may run replicas.
+// processes at once, so a wrapper may run replicas, and one that panics is
+// started again without the others noticing: see Guard.
 func (e *Engine) Start(ctx context.Context) {
 	apps, log := e.Apps, e.Log
+	loop := func(job string, run func(context.Context)) { go e.Guard.Loop(ctx, job, run) }
 
 	// Sends a project's webhooks, and watches the apps they listen to for
 	// crashing. Both claim their work in the database, so every replica may
 	// run them. And drops uploaded source no build is going to read.
 	if e.Webhooks != nil {
-		go e.Webhooks.Run(ctx)
-		go e.Webhooks.WatchCrashes(ctx)
+		loop("webhook deliveries", e.Webhooks.Run)
+		loop("crash watch", e.Webhooks.WatchCrashes)
 	}
-	go apps.RunUploadJanitor(ctx)
+	loop("upload janitor", apps.RunUploadJanitor)
 
 	// Settles builds whose process went away — a restart mid-build, or a
 	// replica that stopped. Level-triggered against the Job rather than driven
 	// by anything this process remembers, so it is correct after a restart and
 	// correct when several replicas run it at once.
-	go apps.RunReleaseBackfill(ctx)
-	go apps.RunOperationAdmission(ctx)
-	go apps.RunReconciler(ctx)
-	go apps.RunAppReconciler(ctx)
+	loop("release backfill", apps.RunReleaseBackfill)
+	loop("deploy admission", apps.RunOperationAdmission)
+	loop("build reconciler", apps.RunReconciler)
+	loop("app reconciler", apps.RunAppReconciler)
 
 	// Counts each app's requests and puts the idle ones to sleep, where the
 	// install has a waker to wake them again.
-	go apps.RunSleeper(ctx)
+	loop("app sleeper", apps.RunSleeper)
 
 	// Records finished database backups and starts the daily ones that are
 	// due. Every replica may run it: the database admits one running job per
 	// app, so two replicas starting the same night's backup start one.
-	go apps.RunBackupScheduler(ctx)
+	loop("database backups", apps.RunBackupScheduler)
 	// Gives a new object store's node its place, then measures every bucket.
-	go apps.RunBuckets(ctx, cmp.Or(e.Config.DefaultRegion, "default"))
+	loop("buckets", func(ctx context.Context) {
+		apps.RunBuckets(ctx, cmp.Or(e.Config.DefaultRegion, "default"))
+	})
 
 	// Records the region of every app made before regions existed, where it
 	// can be told, and does nothing on an install with none. Recording only:
 	// an app's pods learn their region at its next apply.
-	go apps.RunRegionBackfill(ctx)
+	loop("region backfill", apps.RunRegionBackfill)
 
 	// Proves claimed custom domains without anybody pressing anything. What a
 	// name resolves to is a fact any replica can look up.
-	go domain.NewChecker(e.Pool, e.resolver, apps, log).
-		Reserving(apps.CustomDomainReservations).Run(ctx)
+	loop("custom domains", domain.NewChecker(e.Pool, e.resolver, apps, log).
+		Reserving(apps.CustomDomainReservations).Run)
 
 	// Gives each app its siblings' private names, and isolates its namespace
 	// to its project. Every replica may run it: what it writes is the same
 	// from any of them.
-	go apps.RunPrivateNetworks(ctx)
+	loop("private networks", apps.RunPrivateNetworks)
 
 	// Every namespace made before isolation existed, or before its mode
 	// changed, is brought into line now rather than at its next deploy. In a
 	// goroutine for the same reason as the request log below.
 	if iso, ok := e.Orchestrator.(orchestrator.NetworkIsolator); ok {
-		go func() {
+		e.Guard.Go("network isolation", func() {
 			if err := iso.EnsureIsolation(ctx); err != nil {
 				log.Error("could not put network isolation in place", slog.String("error", err.Error()))
 			}
-		}()
+		})
 	}
 
 	// Request logging on by default: an app whose traffic is not being
 	// recorded is an app nobody can debug. In a goroutine because it talks to
 	// the cluster, and an unreachable API server must delay the dashboard
 	// coming up, not stop it.
-	go apps.EnsureHTTPLogs(ctx)
+	e.Guard.Go("request logging", func() { apps.EnsureHTTPLogs(ctx) })
 
 	// Advances node retirements: one app moved at a time, each after the last
 	// has finished. Read from the cluster on every pass, so a retirement
 	// resumes after a restart and replicas make the same choice.
 	if r, ok := retire.For(e.Orchestrator, log); ok {
-		go r.Run(ctx)
+		loop("node retirement", r.Run)
 	}
 }
 

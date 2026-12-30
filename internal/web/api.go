@@ -16,6 +16,7 @@ import (
 	"github.com/codeblocktz/yacht/internal/account"
 	"github.com/codeblocktz/yacht/internal/apitoken"
 	"github.com/codeblocktz/yacht/internal/app"
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/identity"
 )
 
@@ -135,7 +136,9 @@ func (s *Server) apiAuthenticate(next http.Handler) http.Handler {
 			p = apiPrincipal{token: &tok, role: tok.Role}
 			// Recorded off the request: a slow write must not slow the call,
 			// and the throttle in the statement makes most of these no-ops.
-			go s.tokens.Touch(context.WithoutCancel(ctx), tok.TokenID, ip)
+			// Its context is taken now: ctx is given the principal below.
+			touch := context.WithoutCancel(ctx)
+			guard.Guard{Log: s.log}.Go("record a token's use", func() { s.tokens.Touch(touch, tok.TokenID, ip) })
 		} else {
 			o, err := s.ident.Resolve(ctx, r)
 			if err != nil || !o.Valid() {

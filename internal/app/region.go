@@ -818,19 +818,12 @@ func (s *Service) notifyRoutes(change RouteChange) {
 		return
 	}
 	s.routesWG.Add(1)
-	go func() {
+	s.guard.Go("route observer", func() {
 		defer s.routesWG.Done()
-		defer func() {
-			// An observer is the wrapper's code. One that panics must not
-			// take the engine with it.
-			if p := recover(); p != nil {
-				s.log.Error("route observer panicked", slog.Any("panic", p))
-			}
-		}()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		s.opts.Routes.RoutesChanged(ctx, change)
-	}()
+	})
 }
 
 // regionPtr is a region as the database holds it: nil for none.

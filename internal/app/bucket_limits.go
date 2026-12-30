@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/codeblocktz/yacht/internal/bucket"
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
 
@@ -645,14 +646,16 @@ func (d *diskSource) cached() (bucket.Disk, error) {
 	defer d.mu.Unlock()
 	if (d.at.IsZero() || d.now().Sub(d.at) >= diskTTL) && !d.refreshing {
 		d.refreshing = true
-		go func() {
+		guard.Guard{Log: d.log}.Go("read the bucket store's disk", func() {
 			ctx, cancel := context.WithTimeout(context.Background(), diskReadTimeout)
 			defer cancel()
+			defer func() {
+				d.mu.Lock()
+				d.refreshing = false
+				d.mu.Unlock()
+			}()
 			_, _ = d.get(ctx, true)
-			d.mu.Lock()
-			d.refreshing = false
-			d.mu.Unlock()
-		}()
+		})
 	}
 	return d.disk, d.err
 }

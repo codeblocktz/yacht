@@ -125,7 +125,12 @@ func (l podLayout) Open(ctx context.Context, path string, limit int64) (io.ReadC
 	ctx, cancel := context.WithCancel(ctx)
 	pr, pw := io.Pipe()
 	go func() {
-		err := l.o.execInPush(ctx, l.pod, []string{"tar", "-C", imageLayout, "-cf", "-", path}, pw)
+		var err error
+		if panicked := l.o.guard().Once("read a built image", func() {
+			err = l.o.execInPush(ctx, l.pod, []string{"tar", "-C", imageLayout, "-cf", "-", path}, pw)
+		}); panicked != nil {
+			err = panicked
+		}
 		pw.CloseWithError(err) // nil closes it with io.EOF
 	}()
 	closeAll := func() {

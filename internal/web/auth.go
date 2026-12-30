@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/mail"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -772,17 +773,40 @@ type signInError string
 
 func (e signInError) Error() string { return string(e) }
 
-// clientIP is the address the rate limiter counts against.
+// clientIP is the address a request came from: what the rate limiters count
+// against, and what the audit log says.
 //
-// Best effort: behind a proxy chi's RealIP has already replaced RemoteAddr from
-// X-Forwarded-For, which a direct caller can also set. That is why the
-// per-address limit exists and is the tighter of the two — it is the one an
-// enumerator cannot dodge by rotating a header.
+// Behind a proxy that is the last entry of X-Forwarded-For, the one the
+// nearest proxy wrote. Every entry before it, and headers like True-Client-IP
+// that no proxy here writes, are whatever the caller sent; believing them let
+// anybody choose the address they were counted and recorded as. X-Real-IP is
+// for a proxy that sets only that.
+//
+// Best effort still: with no proxy in front, a caller can send either. That is
+// why the per-address limit exists and is the tighter of the two — it is the
+// one an enumerator cannot dodge by rotating a header.
 func clientIP(r *http.Request) string {
+	if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+		last := xff[len(xff)-1]
+		if ip := parseIP(last[strings.LastIndexByte(last, ',')+1:]); ip != "" {
+			return ip
+		}
+	} else if ip := parseIP(r.Header.Get("X-Real-IP")); ip != "" {
+		return ip
+	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}
 	return r.RemoteAddr
+}
+
+// parseIP is s as one spelling of an address, empty when it is not one.
+func parseIP(s string) string {
+	ip, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil {
+		return ""
+	}
+	return ip.Unmap().WithZone("").String()
 }
 
 // attemptLimiter counts attempts per key over a sliding window.

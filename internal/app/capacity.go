@@ -384,7 +384,7 @@ func (s *Service) recordRefusal(ownerID string, f shortfall) {
 		slog.String("team", ownerID), slog.String("resource", f.Resource),
 		slog.Int64("shortfall", f.Amount))
 	s.refusals.Add(1)
-	go func() {
+	s.guard.Go("record a refusal", func() {
 		defer s.refusals.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -393,7 +393,7 @@ func (s *Service) recordRefusal(ownerID string, f shortfall) {
 		}); err != nil {
 			s.log.Error("record capacity refusal", slog.String("error", err.Error()))
 		}
-	}()
+	})
 }
 
 // capacityPolicy reads the policy with read, which either locks it or does

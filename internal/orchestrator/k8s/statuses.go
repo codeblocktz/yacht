@@ -46,7 +46,13 @@ func (o *Orchestrator) AppStatuses(
 	)
 	for owner, refs := range byOwner {
 		wg.Go(func() {
-			got, err := o.ownerStatuses(ctx, owner, refs)
+			var got map[orchestrator.Ref]orchestrator.AppStatus
+			var err error
+			if panicked := o.guard().Once("read services' status", func() {
+				got, err = o.ownerStatuses(ctx, owner, refs)
+			}); panicked != nil {
+				err = panicked
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -79,8 +85,20 @@ func (o *Orchestrator) ownerStatuses(
 		depErr, cronErr error
 		wg              sync.WaitGroup
 	)
-	wg.Go(func() { deps, depErr = o.client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, mine) })
-	wg.Go(func() { crons, cronErr = o.client.BatchV1().CronJobs(metav1.NamespaceAll).List(ctx, mine) })
+	wg.Go(func() {
+		if err := o.guard().Once("list deployments", func() {
+			deps, depErr = o.client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, mine)
+		}); err != nil {
+			depErr = err
+		}
+	})
+	wg.Go(func() {
+		if err := o.guard().Once("list cron jobs", func() {
+			crons, cronErr = o.client.BatchV1().CronJobs(metav1.NamespaceAll).List(ctx, mine)
+		}); err != nil {
+			cronErr = err
+		}
+	})
 	wg.Wait()
 	if depErr != nil {
 		return nil, fmt.Errorf("k8s: list deployments of %s: %w", owner, depErr)

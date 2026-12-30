@@ -277,7 +277,10 @@ func (s *Service) maintainOperationLease(
 			cancel()
 		})
 	}
-	go func() {
+	s.guard.Go("deploy lease", func() {
+		// A lease nobody renews is somebody else's to take, so the work ends
+		// with this however this ends.
+		defer cancel()
 		tick := time.NewTicker(operationLease / 3)
 		defer tick.Stop()
 		for {
@@ -289,12 +292,11 @@ func (s *Service) maintainOperationLease(
 			case <-tick.C:
 				if err := s.renewOperation(work, op); err != nil {
 					s.log.Warn("operation lease lost", "operation_id", op.ID, "error", err)
-					cancel()
 					return
 				}
 			}
 		}
-	}()
+	})
 	return work, stop
 }
 
@@ -1109,9 +1111,10 @@ func notReadyInTime(status orchestrator.AppStatus) bool {
 	return status.Reason == orchestrator.ReasonProgressDeadlineExceeded
 }
 
-func (s *Service) executeOperation(ctx context.Context, op Operation) error {
+func (s *Service) executeOperation(ctx context.Context, op Operation) (failed error) {
 	ctx, stopLease := s.maintainOperationLease(ctx, op)
 	defer stopLease()
+	defer s.failPanickedOperation(ctx, &op, &failed)
 	if op.Status != OperationClaimed || op.Checkpoint != OperationClaimed {
 		return ErrOperationRecoveryPending
 	}
@@ -1132,7 +1135,8 @@ func (s *Service) executeOperation(ctx context.Context, op Operation) error {
 
 func (s *Service) applyAndVerifyOperation(
 	ctx context.Context, op Operation, a App, stageErr error,
-) error {
+) (failed error) {
+	defer s.failPanickedOperation(ctx, &op, &failed)
 	err := stageErr
 	// Every operation that reaches here is about to change the release the
 	// app runs — a build, a redeploy, a rollback, a settings rollout — and so
@@ -1198,8 +1202,33 @@ func (s *Service) executeRecoveredBuildOperation(ctx context.Context, op Operati
 	return s.applyAndVerifyOperation(ctx, op, a, nil)
 }
 
+// failPanickedOperation, deferred by whatever moves an operation through its
+// stages, fails the deploy that panicked. Left as it was, its lease would run
+// out and the next worker would claim it and panic on it again, for ever.
+//
+// Deferred by the function holding op, not around it: each stage is recorded
+// in that function's own copy, and the store refuses an ending from any other.
+//
+// A build is left alone. Its Job goes on in the cluster without this process,
+// and the reconciler settles it as it does one whose worker went away.
+func (s *Service) failPanickedOperation(ctx context.Context, op *Operation, failed *error) {
+	p := recover()
+	if p == nil {
+		return
+	}
+	*failed = s.guard.Recovered("deploy", p)
+	if op.Status == OperationBuilding {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := s.completeOperation(ctx, *op, *failed); err != nil && !errors.Is(err, *failed) {
+		s.log.Error("could not fail a deploy that panicked", "operation_id", op.ID, "error", err)
+	}
+}
+
 func (s *Service) startClaimedOperation(ctx context.Context, op Operation) {
-	go func() {
+	s.guard.Go("deploy", func() {
 		work, cancel := context.WithTimeout(ctx, deployTimeout)
 		defer cancel()
 		if err := s.executeOperation(work, op); err != nil &&
@@ -1207,23 +1236,24 @@ func (s *Service) startClaimedOperation(ctx context.Context, op Operation) {
 			!errors.Is(err, ErrOperationRecoveryPending) {
 			s.log.Warn("admitted deploy failed", "operation_id", op.ID, "error", err)
 		}
-	}()
+	})
 }
 
 func (s *Service) startRecoveredBuildOperation(ctx context.Context, op Operation) {
-	go func() {
+	s.guard.Go("deploy", func() {
 		work, cancel := context.WithTimeout(ctx, deployTimeout)
 		defer cancel()
 		if err := s.executeRecoveredBuildOperation(work, op); err != nil &&
 			!errors.Is(err, ErrOperationClaimLost) {
 			s.log.Warn("recovered build deploy failed", "operation_id", op.ID, "error", err)
 		}
-	}()
+	})
 }
 
-func (s *Service) executeRecoveredAppOperation(ctx context.Context, op Operation) error {
+func (s *Service) executeRecoveredAppOperation(ctx context.Context, op Operation) (failed error) {
 	ctx, stopLease := s.maintainOperationLease(ctx, op)
 	defer stopLease()
+	defer s.failPanickedOperation(ctx, &op, &failed)
 	if op.ClaimToken == nil ||
 		(op.Status != OperationApplying && op.Status != OperationVerifying) {
 		return ErrOperationRecoveryPending
@@ -1301,7 +1331,7 @@ func (s *Service) executeRecoveredAppOperation(ctx context.Context, op Operation
 }
 
 func (s *Service) startRecoveredAppOperation(ctx context.Context, op Operation) {
-	go func() {
+	s.guard.Go("deploy", func() {
 		work, cancel := context.WithTimeout(ctx, deployTimeout)
 		defer cancel()
 		if err := s.executeRecoveredAppOperation(work, op); err != nil &&
@@ -1309,7 +1339,7 @@ func (s *Service) startRecoveredAppOperation(ctx context.Context, op Operation) 
 			!errors.Is(err, ErrClusterObservation) {
 			s.log.Warn("recovered app deploy failed", "operation_id", op.ID, "error", err)
 		}
-	}()
+	})
 }
 
 // RunOperationAdmission reclaims expired ownership and promotes durable queued

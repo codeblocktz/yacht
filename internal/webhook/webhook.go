@@ -42,6 +42,7 @@ import (
 
 	"github.com/codeblocktz/yacht/internal/app"
 	"github.com/codeblocktz/yacht/internal/egress"
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/secret"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
@@ -133,6 +134,8 @@ type Options struct {
 	// Interval is how often the worker looks for due deliveries without
 	// being told; zero is five seconds.
 	Interval time.Duration
+	// OnPanic is told of a panic while sending. See guard.Guard.
+	OnPanic func(guard.Panic)
 }
 
 // Service keeps webhooks, records their deliveries, and sends them.
@@ -144,6 +147,7 @@ type Service struct {
 	log    *slog.Logger
 	opts   Options
 	client *http.Client
+	guard  guard.Guard
 
 	// kick wakes the worker when a delivery is written, so an event is sent
 	// in a moment rather than at the next tick.
@@ -171,6 +175,7 @@ func New(pool *pgxpool.Pool, keeper *secret.Keeper, orch orchestrator.Orchestrat
 	return &Service{
 		pool: pool, q: dbgen.New(pool), keeper: keeper, orch: orch, log: log,
 		opts: opts, client: client, kick: make(chan struct{}, 1),
+		guard: guard.Guard{Log: log, OnPanic: opts.OnPanic},
 	}
 }
 
