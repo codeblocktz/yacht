@@ -69,9 +69,9 @@ func (s *Service) SleepIdleApps(ctx context.Context) error {
 		return nil
 	}
 	for _, row := range rows {
-		if err := s.guard.Each(ctx, "app sleeper", row.App.Name, func() error {
+		if err := s.guard.Each(ctx, "app sleeper", ofTeam(row.App.Name, row.App.OwnerID), func() error {
 			return s.sleepIfIdle(ctx, row, counts)
-		}); err != nil {
+		}); err != nil && !errors.Is(err, guard.ErrHeldBack) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -172,7 +172,7 @@ func (s *Service) settleStaleWakes(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		_ = s.guard.Each(ctx, "app sleeper", row.Name, func() error {
+		_ = s.guard.Each(ctx, "app sleeper", "the abandoned wake of "+ofTeam(row.Name, row.OwnerID), func() error {
 			a := toApp(row)
 			s.wakesMu.Lock()
 			_, mine := s.wakes[a.ID]
@@ -204,9 +204,9 @@ func (s *Service) wakeStranded(ctx context.Context) error {
 	}
 	for _, row := range rows {
 		a := toApp(row)
-		if err := s.guard.Each(ctx, "app sleeper", a.Name, func() error {
+		if err := s.guard.Each(ctx, "app sleeper", "waking "+ofTeam(a.Name, a.OwnerID), func() error {
 			return s.forceAwake(ctx, a, WokeByInstall)
-		}); err != nil {
+		}); err != nil && !errors.Is(err, guard.ErrHeldBack) {
 			s.log.Warn("wake a stranded app", slog.String("app", a.Name), slog.String("error", err.Error()))
 		}
 	}

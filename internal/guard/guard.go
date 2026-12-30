@@ -77,13 +77,7 @@ func (g Guard) log() *slog.Logger {
 //
 // Loop returns when the job does, so it is called with go.
 func (g Guard) Loop(ctx context.Context, job string, run func(context.Context)) {
-	first, last := g.first, g.last
-	if first <= 0 {
-		first = firstRestart
-	}
-	if last <= 0 {
-		last = lastRestart
-	}
+	first, last := g.waits()
 	alive := &pulse{g: g, ctx: ctx, job: job, grace: g.grace}
 	if alive.grace <= 0 {
 		alive.grace = grace
@@ -113,6 +107,18 @@ func (g Guard) Loop(ctx context.Context, job string, run func(context.Context)) 
 	}
 }
 
+// waits is the first and the longest wait after a panic.
+func (g Guard) waits() (first, last time.Duration) {
+	first, last = g.first, g.last
+	if first <= 0 {
+		first = firstRestart
+	}
+	if last <= 0 {
+		last = lastRestart
+	}
+	return first, last
+}
+
 // catch runs fn and is the panic it ended in, if it did.
 func catch(fn func()) (p Panic, panicked bool) {
 	defer func() {
@@ -137,16 +143,34 @@ func (g Guard) Once(job string, fn func()) error {
 
 // Each runs fn for one record of a job's work, and is its error, or
 // ErrPanicked: the caller logs the first and goes on to the next record
-// either way. about names the record. The loop the job runs in is Alive once
-// it is done, so a pass over many records is not taken for a stuck one.
+// either way. The loop the job runs in is Alive once it is done, so a pass
+// over many records is not taken for a stuck one.
+//
+// In a Loop, a record that panicked is held back before it is run again: a
+// second, then twice as long each time, up to five minutes, and forgotten once
+// it runs without a panic. Until then Each returns ErrHeldBack and does
+// nothing. An error is no panic, and holds nothing back.
+//
+// about names the record, for a person and as what is held back: two records
+// of a job, or two things done to one, must not share it.
 func (g Guard) Each(ctx context.Context, job, about string, fn func() error) (err error) {
 	defer still(ctx)
+	held, r := holdsOf(ctx), record{job, about}
+	if held.heldBack(r) {
+		return ErrHeldBack
+	}
 	p, panicked := catch(func() { err = fn() })
 	if !panicked {
+		held.forget(r)
 		return err
 	}
 	p.Job, p.About = job, about
-	g.report(p)
+	first, last := g.waits()
+	if wait := held.panicked(r, first, last); wait > 0 {
+		g.report(p, slog.Duration("held_back", wait))
+	} else {
+		g.report(p)
+	}
 	return ErrPanicked
 }
 
@@ -164,9 +188,10 @@ func (g Guard) Recovered(job string, value any) error {
 	return ErrPanicked
 }
 
-func (g Guard) report(p Panic) {
+func (g Guard) report(p Panic, more ...any) {
 	log := g.log()
 	attrs := []any{slog.String("job", p.Job), slog.Any("panic", p.Value), slog.String("stack", string(p.Stack))}
+	attrs = append(attrs, more...)
 	if p.About != "" {
 		attrs = append(attrs, slog.String("about", p.About))
 	}

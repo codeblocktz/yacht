@@ -181,6 +181,7 @@ func (s *Service) SyncPrivateNetworks(ctx context.Context) error {
 		switch {
 		case err == nil:
 			st.written[n.Namespace] = fp
+		case errors.Is(err, guard.ErrHeldBack):
 		case errors.Is(err, orchestrator.ErrNotFound):
 			// Not deployed yet: there is nothing to give names to, and the
 			// pass after its first deploy will.

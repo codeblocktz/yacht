@@ -36,6 +36,10 @@ func convergenceMatches(status orchestrator.AppStatus, releaseID uuid.UUID, vers
 	return status.ReleaseID == releaseID.String() && status.ConfigVersion == version
 }
 
+// ofTeam names an app, or a team's bucket, where the log or a guard has to
+// tell it from another team's of the same name.
+func ofTeam(name, ownerID string) string { return name + " of team " + ownerID }
+
 // ReconcileApps performs one deterministic convergence pass. It is exported
 // so tests and repair tooling can run one pass without starting a background
 // clock.
@@ -48,9 +52,9 @@ func (s *Service) ReconcileApps(ctx context.Context) error {
 		return fmt.Errorf("app: list apps for reconciliation: %w", err)
 	}
 	for _, row := range rows {
-		if err := s.guard.Each(ctx, "app reconciler", row.Name, func() error {
+		if err := s.guard.Each(ctx, "app reconciler", ofTeam(row.Name, row.OwnerID), func() error {
 			return s.reconcileApp(ctx, toApp(row))
-		}); err != nil {
+		}); err != nil && !errors.Is(err, guard.ErrHeldBack) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

@@ -1,11 +1,13 @@
 package retire
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -356,5 +358,47 @@ func TestStoppingClearsTheMarkAndReopens(t *testing.T) {
 	r.pass(ctx)
 	if len(c.calls) != before {
 		t.Errorf("the loop still acted on a stopped retirement: %v", c.calls[before:])
+	}
+}
+
+// twoRetiring is a cluster with two nodes on their way out, the first of
+// which cannot be read without a panic.
+type twoRetiring struct {
+	*cluster
+	asked []string
+}
+
+func (c *twoRetiring) Nodes(context.Context) ([]orchestrator.NodeInfo, error) {
+	since := time.Unix(1_780_000_000, 0)
+	return []orchestrator.NodeInfo{{Name: "bad", RetiringSince: since}, {Name: "old", RetiringSince: since}}, nil
+}
+
+func (c *twoRetiring) RetirePlan(ctx context.Context, node string) (orchestrator.RetirePlan, error) {
+	c.asked = append(c.asked, node)
+	if node == "bad" {
+		panic("a nil the plan did not expect")
+	}
+	return c.cluster.RetirePlan(ctx, node)
+}
+
+// One node that panics leaves the ones after it moving, and is held back in
+// silence: a line on every pass would say nothing the panic's own did not.
+func TestANodeThatPanicsLeavesTheRestMoving(t *testing.T) {
+	c := &twoRetiring{cluster: newCluster()}
+	var log bytes.Buffer
+	r, ok := For(c, slog.New(slog.NewTextHandler(&log, nil)))
+	if !ok {
+		t.Fatal("the in-memory cluster should support retiring")
+	}
+	r.guard.Loop(context.Background(), "node retirement", func(ctx context.Context) {
+		r.pass(ctx)
+		log.Reset()
+		r.pass(ctx)
+	})
+	if want := []string{"bad", "old", "old"}; !slices.Equal(c.asked, want) {
+		t.Errorf("nodes looked at = %v, want %v", c.asked, want)
+	}
+	if strings.Contains(log.String(), "bad") {
+		t.Errorf("a pass that held it back logged %s", log.String())
 	}
 }

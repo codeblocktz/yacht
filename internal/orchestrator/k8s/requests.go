@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +33,12 @@ const requestsMetric = "traefik_service_requests_total"
 // defaultMetricsPort is where Traefik's chart serves its Prometheus metrics,
 // for a pod that does not name the port.
 const defaultMetricsPort = "9100"
+
+// metricsTimeout is how long one Traefik pod has to answer. The API server
+// puts no limit of its own on what it proxies to a pod, so one that takes the
+// connection and says nothing would otherwise be waited on for ever. A
+// variable so a test need not wait.
+var metricsTimeout = 20 * time.Second
 
 // RequestCounts reads every Traefik pod's counters through the API server,
 // and totals them per app.
@@ -60,8 +67,10 @@ func (o *Orchestrator) RequestCounts(
 	}
 
 	for _, pod := range pods {
+		read, cancel := context.WithTimeout(ctx, metricsTimeout)
 		body, err := o.client.CoreV1().Pods(pod.Namespace).
-			ProxyGet("http", pod.Name, metricsPort(pod), "/metrics", nil).DoRaw(ctx)
+			ProxyGet("http", pod.Name, metricsPort(pod), "/metrics", nil).DoRaw(read)
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("k8s: read request counts from %s: %w", pod.Name, err)
 		}

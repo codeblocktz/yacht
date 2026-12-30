@@ -498,3 +498,57 @@ func TestADeliveryThatPanicsIsAnAttempt(t *testing.T) {
 		t.Fatalf("after a panic = %+v, want pending after one attempt", ds)
 	}
 }
+
+// firstPanics panics when it is asked about the first team it is asked about.
+type firstPanics struct {
+	*failingOrchestrator
+	bad   orchestrator.OwnerID
+	asked []orchestrator.OwnerID
+}
+
+func (f *firstPanics) AppStatus(ctx context.Context, ref orchestrator.Ref) (orchestrator.AppStatus, error) {
+	f.asked = append(f.asked, ref.Owner)
+	if f.bad == "" {
+		f.bad = ref.Owner
+	}
+	if f.bad == ref.Owner {
+		panic("a nil the status did not expect")
+	}
+	return f.failingOrchestrator.AppStatus(ctx, ref)
+}
+
+// One app whose state panics leaves the others watched, another team's of the
+// same name among them.
+func TestAnAppThatPanicsTheCrashWatchLeavesTheRestWatched(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, "hook-watch-one", true)
+	for _, team := range []string{f.team, "hook-watch-two"} {
+		project := f.project
+		if team != f.team {
+			if err := f.apps.EnsureOwner(ctx, team, team, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.pool.QueryRow(ctx, `INSERT INTO projects (owner_id, name, slug) VALUES ($1, 'web', 'web') RETURNING id`,
+				team).Scan(&project); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, _, err := f.svc.Create(ctx, team, project, uuid.Nil, Input{
+			URL: "https://example.test/hook", Events: []string{app.EventAppCrashed},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a, err := f.apps.Create(ctx, team, app.CreateInput{Name: "worker", Image: "nginx:alpine", Replicas: 1, ProjectID: project})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.serving(t, a.ID)
+	}
+	orch := &firstPanics{failingOrchestrator: f.orch}
+	f.svc.orch = orch
+	// In a loop, where a record that panicked is held back by its name.
+	f.svc.guard.Loop(ctx, "crash watch", f.svc.CheckCrashes)
+	if len(orch.asked) != 2 || orch.asked[0] == orch.asked[1] {
+		t.Errorf("asked after the apps of %v, want each team's once", orch.asked)
+	}
+}

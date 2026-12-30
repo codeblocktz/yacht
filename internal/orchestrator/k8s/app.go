@@ -76,9 +76,14 @@ func (o *Orchestrator) ApplyApp(ctx context.Context, spec orchestrator.AppSpec) 
 		return o.applyScheduled(ctx, spec)
 	}
 
-	// Going to sleep, the route moves to the waker before the pods go away,
-	// so a request arriving in between is held by the waker rather than
-	// answered by a controller with nothing to send it to.
+	cur, err := o.currentDeployment(ctx, spec.Ref)
+	if err != nil {
+		return err
+	}
+
+	// Going to sleep, the route moves to the waker, and is given time to be
+	// routed by, before the pods go away, so a request arriving in between is
+	// held by the waker rather than sent to a pod that has gone.
 	if spec.Waker != nil {
 		if err := o.applyWakerRoute(ctx, spec); err != nil {
 			return err
@@ -86,9 +91,16 @@ func (o *Orchestrator) ApplyApp(ctx context.Context, spec orchestrator.AppSpec) 
 		if err := o.applyIngress(ctx, spec); err != nil {
 			return err
 		}
+		settle := o.beforeSleep
+		if spec.Replicas > 0 {
+			settle = o.beforeWake
+		}
+		if err := settle(ctx, spec.Ref, cur); err != nil {
+			return err
+		}
 	}
 
-	if err := o.applyDeployment(ctx, spec); err != nil {
+	if err := o.applyDeployment(ctx, spec, cur); err != nil {
 		return err
 	}
 
@@ -152,7 +164,11 @@ func (o *Orchestrator) ApplyApp(ctx context.Context, spec orchestrator.AppSpec) 
 	return nil
 }
 
-func (o *Orchestrator) applyDeployment(ctx context.Context, spec orchestrator.AppSpec) error {
+// applyDeployment writes the workload's Deployment. cur is the one there is,
+// nil for none yet.
+func (o *Orchestrator) applyDeployment(
+	ctx context.Context, spec orchestrator.AppSpec, cur *appsv1.Deployment,
+) error {
 	container, err := o.container(spec)
 	if err != nil {
 		return err
@@ -181,11 +197,11 @@ func (o *Orchestrator) applyDeployment(ctx context.Context, spec orchestrator.Ap
 		// to change when they do or the pods keep the old ones.
 		podAnnotations[orchestrator.AnnotationSecrets] = secretsHash(spec.Secrets)
 	}
-	podReleaseID, err := o.podReleaseID(ctx, spec, podAnnotations)
+	podAnnotations[orchestrator.AnnotationReleaseID] = podReleaseID(spec, cur, podAnnotations)
+	draining, err := o.shouldDrain(spec, cur, podAnnotations)
 	if err != nil {
 		return err
 	}
-	podAnnotations[orchestrator.AnnotationReleaseID] = podReleaseID
 	pendingAnnotations := map[string]string{
 		orchestrator.AnnotationRevision:      specHash(spec),
 		orchestrator.AnnotationReleaseID:     "",
@@ -220,6 +236,9 @@ func (o *Orchestrator) applyDeployment(ctx context.Context, spec orchestrator.Ap
 		)...)
 	podSpec = placeInPool(podSpec, spec.Pool)
 	podSpec = placeInRegion(podSpec, spec.Region)
+	if draining {
+		drain(podSpec)
+	}
 
 	// A rolling update starts the replacement before the original stops. With a
 	// ReadWriteOnce claim the replacement cannot mount what the original still
@@ -307,25 +326,20 @@ func (o *Orchestrator) applyDeployment(ctx context.Context, spec orchestrator.Ap
 //
 // The same count is not carried, on purpose. A release that changes nothing
 // at all is a Redeploy, and restarting the pods is what it is for.
-func (o *Orchestrator) podReleaseID(
-	ctx context.Context, spec orchestrator.AppSpec, podAnnotations map[string]string,
-) (string, error) {
-	cur, err := o.client.AppsV1().Deployments(spec.Namespace).
-		Get(ctx, spec.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return spec.ReleaseID, nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("k8s: get deployment %s: %w", spec.Ref, err)
+func podReleaseID(
+	spec orchestrator.AppSpec, cur *appsv1.Deployment, podAnnotations map[string]string,
+) string {
+	if cur == nil {
+		return spec.ReleaseID
 	}
 	running := cur.Spec.Template.Annotations
 	stamp := running[orchestrator.AnnotationReleaseID]
 	if stamp == "" || cur.Spec.Replicas == nil || *cur.Spec.Replicas == spec.Replicas ||
 		running[orchestrator.AnnotationRevision] != podAnnotations[orchestrator.AnnotationRevision] ||
 		running[orchestrator.AnnotationSecrets] != podAnnotations[orchestrator.AnnotationSecrets] {
-		return spec.ReleaseID, nil
+		return spec.ReleaseID
 	}
-	return stamp, nil
+	return stamp
 }
 
 // placeInPool keeps a workload's pods on its pool's nodes: a node selector on

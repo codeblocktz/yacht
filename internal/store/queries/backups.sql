@@ -16,9 +16,10 @@ VALUES (
 )
 RETURNING *;
 
--- name: SetDatabaseBackupJob :exec
+-- name: SetDatabaseBackupJob :execrows
 -- The object and the Job are named after the row, so they are set once it
--- exists: the name is what lets a settler in any engine process find both.
+-- exists: the name is what lets a settler in any engine process find both. No
+-- row is one a settler has given up on meanwhile, and its Job is not made.
 UPDATE database_backups SET job_name = @job_name, object_key = @object_key
 WHERE id = @id AND status = 'running';
 

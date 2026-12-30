@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -205,5 +206,15 @@ func TestArgumentsReachTheContainerAndTheFingerprint(t *testing.T) {
 	spec.Args = nil
 	if specHash(spec) != plain {
 		t.Error("an app with no arguments changed fingerprint")
+	}
+}
+
+// A job recorded before it was named is one nobody started. Asked for by an
+// empty name, the client answers with an error of its own before it reaches the
+// API server, and an error leaves whatever waits on the job waiting for ever.
+func TestAJobThatWasNeverNamedIsNotFound(t *testing.T) {
+	o := atServer(t, func(http.ResponseWriter, *http.Request) { t.Error("the API server was asked for it") })
+	if st, err := o.JobState(context.Background(), "ns", ""); err != nil || st.Found || st.Done {
+		t.Errorf("JobState = %+v, %v; want not found", st, err)
 	}
 }

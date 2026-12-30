@@ -55,7 +55,7 @@ func (s *Service) CheckCrashes(ctx context.Context) {
 		return
 	}
 	for _, r := range rows {
-		_ = s.guard.Each(ctx, "crash watch", r.Name, func() error {
+		_ = s.guard.Each(ctx, "crash watch", r.Name+" of team "+r.OwnerID, func() error {
 			status, err := s.orch.AppStatus(ctx, orchestrator.Ref{
 				Owner: orchestrator.OwnerID(r.OwnerID), Namespace: r.Namespace, Name: r.Name,
 			})

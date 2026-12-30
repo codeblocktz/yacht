@@ -659,7 +659,7 @@ SET state = $1, last_error = $2,
         ELSE now()
     END,
     updated_at = now()
-WHERE owner_id = $3 AND app_id = $4
+WHERE owner_id = $3 AND app_id = $4 AND state <> 'ready'
 `
 
 type SetReleaseBackfillStateParams struct {
@@ -669,6 +669,8 @@ type SetReleaseBackfillStateParams struct {
 	AppID     uuid.UUID
 }
 
+// Never over ready: another replica may have finished the app while this one
+// was failing at it.
 func (q *Queries) SetReleaseBackfillState(ctx context.Context, arg SetReleaseBackfillStateParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setReleaseBackfillState,
 		arg.State,

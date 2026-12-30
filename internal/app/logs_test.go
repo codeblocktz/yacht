@@ -484,3 +484,66 @@ func TestAControllerYachtCannotConfigureIsNotFatal(t *testing.T) {
 		t.Error("reported logging as on where it could not be configured")
 	}
 }
+
+// finishingOrchestrator has something happen while an app's pods are read,
+// which is between the database reads of a page about it.
+type finishingOrchestrator struct {
+	*recordingOrchestrator
+	meanwhile func()
+}
+
+func (f *finishingOrchestrator) AppStatus(ctx context.Context, ref orchestrator.Ref) (orchestrator.AppStatus, error) {
+	if do := f.meanwhile; do != nil {
+		f.meanwhile = nil
+		do()
+	}
+	return f.recordingOrchestrator.AppStatus(ctx, ref)
+}
+
+// A deploy that ends as somebody asks about it is still going, or has
+// succeeded and is the live one. "Succeeded, and not live" is what a release
+// that was replaced looks like, and a script waiting for its deploy took it
+// for a failure.
+func TestADeployThatJustEndedIsTheActiveOne(t *testing.T) {
+	ctx := context.Background()
+	orch := &finishingOrchestrator{recordingOrchestrator: &recordingOrchestrator{Noop: orchestrator.NewNoop()}}
+	s, _, pool := testService(t, Options{})
+	s.orch = orch
+	ownerID := owner(t, s, pool, "owner-deploy-ends")
+	a, err := createAndDeploy(t, s, ctx, ownerID, CreateInput{
+		Name: "web", Image: "nginx:alpine", Replicas: 1, Port: 80,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := s.Redeploy(ctx, ownerID, "web"); err != nil {
+		t.Fatalf("Redeploy: %v", err)
+	}
+	deps, err := s.Deployments(ctx, ownerID, a.ID, 1)
+	if err != nil || len(deps) != 1 {
+		t.Fatalf("Deployments = %v, %v", deps, err)
+	}
+
+	ended := false
+	orch.meanwhile = func() {
+		if err := executeNamedOperation(s, ctx, ownerID, "web"); err != nil {
+			t.Errorf("run the redeploy: %v", err)
+		}
+		ended = true
+	}
+	for _, when := range []string{"as it ends", "after"} {
+		d, err := s.Deployment(ctx, ownerID, "web", deps[0].ID)
+		if err != nil {
+			t.Fatalf("Deployment: %v", err)
+		}
+		if !ended {
+			t.Fatal("the deploy did not end while it was asked about")
+		}
+		if d.Status == DeploySucceeded && !d.IsActive {
+			t.Errorf("%s, the deploy reads as succeeded and not the active one", when)
+		}
+		if when == "after" && d.Status != DeploySucceeded {
+			t.Errorf("after, the deploy is %s", d.Status)
+		}
+	}
+}

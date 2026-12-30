@@ -209,7 +209,7 @@ func (r *Retirer) pass(ctx context.Context) {
 		if err := r.guard.Each(ctx, "node retirement", n.Name, func() error {
 			_, err := r.Step(ctx, n.Name)
 			return err
-		}); err != nil && ctx.Err() == nil {
+		}); err != nil && ctx.Err() == nil && !errors.Is(err, guard.ErrHeldBack) {
 			r.log.Warn("retire: step", slog.String("node", n.Name), slog.String("error", err.Error()))
 		}
 	}

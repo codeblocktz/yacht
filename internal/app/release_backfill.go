@@ -35,7 +35,7 @@ func (s *Service) BackfillReleases(ctx context.Context) error {
 	}
 	var failed []error
 	for _, row := range rows {
-		err := s.guard.Each(ctx, "release backfill", row.App.Name, func() error {
+		err := s.guard.Each(ctx, "release backfill", ofTeam(row.App.Name, row.App.OwnerID), func() error {
 			digest, resolveErr := s.manifests.ResolveDigest(ctx, row.App.Image)
 			if resolveErr != nil {
 				if errors.Is(resolveErr, context.Canceled) ||
@@ -62,9 +62,27 @@ func (s *Service) BackfillReleases(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err != nil {
-			// Still pending, and the ones after it have their turn.
+		if err == nil {
+			continue
+		}
+		// Still pending, and behind the ones that are due now: left at the
+		// front, a batch of apps that keep failing would be all there ever is.
+		// lastError is shown to the app's owner.
+		lastError := row.LastError
+		switch {
+		case errors.Is(err, guard.ErrHeldBack):
+		case errors.Is(err, guard.ErrPanicked), errors.Is(err, context.DeadlineExceeded):
+			lastError = err.Error()
+		default:
+			lastError = "app: the release could not be recorded; it is tried again in a minute"
+		}
+		if !errors.Is(err, guard.ErrHeldBack) {
 			failed = append(failed, fmt.Errorf("app: backfill the release of %s: %w", row.App.Name, err))
+		}
+		if _, err := s.q.SetReleaseBackfillState(ctx, dbgen.SetReleaseBackfillStateParams{
+			OwnerID: row.App.OwnerID, AppID: row.App.ID, State: BaselinePending, LastError: lastError,
+		}); err != nil {
+			failed = append(failed, fmt.Errorf("app: put off the backfill of %s: %w", row.App.Name, err))
 		}
 	}
 	if len(failed) > 0 {

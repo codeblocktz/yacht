@@ -41,17 +41,19 @@ type LogRequest struct {
 func (s *Service) Deployment(
 	ctx context.Context, ownerID, appName string, deployID uuid.UUID,
 ) (Deployment, error) {
-	a, err := s.Get(ctx, ownerID, appName)
-	if err != nil {
-		return Deployment{}, err
-	}
-
+	// The deployment before its app. A deploy that ends writes both at once,
+	// and one that ended between two reads the other way round was shown as
+	// succeeded and not the active one.
 	row, err := s.q.GetDeployment(ctx, dbgen.GetDeploymentParams{OwnerID: ownerID, ID: deployID})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Deployment{}, ErrNotFound
 		}
 		return Deployment{}, fmt.Errorf("app: read deployment: %w", err)
+	}
+	a, err := s.Get(ctx, ownerID, appName)
+	if err != nil {
+		return Deployment{}, err
 	}
 	// The deployment has to belong to the app in the URL, or a deployment id is
 	// a way to read across apps within a team.

@@ -271,9 +271,12 @@ type ListDueDatabaseBackupsRow struct {
 	Name    string
 }
 
-// Every database whose daily backup is on and has not been taken, or tried,
-// in the last day — less a few minutes, so a schedule that ran at 03:00:05
-// yesterday still runs at about 03:00 today rather than drifting later.
+// Every database whose daily backup is on and has not succeeded in the last
+// day — less a few minutes, so a schedule that ran at 03:00:05 yesterday still
+// runs at about 03:00 today rather than drifting later. A failed scheduled run
+// retries after a one-hour cooldown, up to three failed attempts per day, so a
+// transient failure recovers the same day while a broken database does not
+// loop forever.
 func (q *Queries) ListDueDatabaseBackups(ctx context.Context) ([]ListDueDatabaseBackupsRow, error) {
 	rows, err := q.db.Query(ctx, listDueDatabaseBackups)
 	if err != nil {
@@ -419,7 +422,7 @@ func (q *Queries) ListRunningDatabaseBackups(ctx context.Context) ([]ListRunning
 	return items, nil
 }
 
-const setDatabaseBackupJob = `-- name: SetDatabaseBackupJob :exec
+const setDatabaseBackupJob = `-- name: SetDatabaseBackupJob :execrows
 UPDATE database_backups SET job_name = $1, object_key = $2
 WHERE id = $3 AND status = 'running'
 `
@@ -431,10 +434,14 @@ type SetDatabaseBackupJobParams struct {
 }
 
 // The object and the Job are named after the row, so they are set once it
-// exists: the name is what lets a settler in any engine process find both.
-func (q *Queries) SetDatabaseBackupJob(ctx context.Context, arg SetDatabaseBackupJobParams) error {
-	_, err := q.db.Exec(ctx, setDatabaseBackupJob, arg.JobName, arg.ObjectKey, arg.ID)
-	return err
+// exists: the name is what lets a settler in any engine process find both. No
+// row is one a settler has given up on meanwhile, and its Job is not made.
+func (q *Queries) SetDatabaseBackupJob(ctx context.Context, arg SetDatabaseBackupJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setDatabaseBackupJob, arg.JobName, arg.ObjectKey, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setDatabaseBackupSchedule = `-- name: SetDatabaseBackupSchedule :exec

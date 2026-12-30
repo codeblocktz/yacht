@@ -295,6 +295,10 @@ func Alive(ctx context.Context, every time.Duration) { guard.Alive(ctx, every) }
 // ErrPanicked is what work a Guard ran once failed with, when it panicked.
 var ErrPanicked = guard.ErrPanicked
 
+// ErrHeldBack is what Guard.Each returns for a record it did not run, because
+// the last run panicked and its wait is not over: nothing was done for it.
+var ErrHeldBack = guard.ErrHeldBack
+
 const (
 	RoleOwner  = account.RoleOwner
 	RoleAdmin  = account.RoleAdmin

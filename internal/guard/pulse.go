@@ -21,14 +21,16 @@ type Stuck struct {
 	Silent time.Duration
 }
 
-// pulse is when a loop last said it was alive. A goroutine cannot be stopped
-// from outside, so a job that hangs is reported and not restarted: that takes
-// a restart of the process.
+// pulse is what is kept of one loop: when it last said it was alive, and which
+// of its records are held back. A goroutine cannot be stopped from outside, so
+// a job that hangs is reported and not restarted: that takes a restart of the
+// process.
 type pulse struct {
 	g     Guard
 	ctx   context.Context
 	job   string
 	grace time.Duration
+	holds holds
 
 	mu     sync.Mutex
 	timer  *time.Timer
@@ -124,19 +126,28 @@ func (p *pulse) check() {
 // jobLabel marks a loop's goroutine, and those it starts, in a profile.
 const jobLabel = "job"
 
-// stacks is where the job's goroutines are: what a stuck one is waiting for.
+// loopFrame is in the stack of the loop's own goroutine, and of none it started.
+const loopFrame = "guard.Guard.Loop"
+
+// stacks is where the job's goroutines are: what a stuck one is waiting for. The
+// loop's own is first, since the rest, the deploys it started among them, may
+// be more than is kept.
 func stacks(job string) string {
 	var all bytes.Buffer
 	if err := pprof.Lookup("goroutine").WriteTo(&all, 1); err != nil {
 		return err.Error()
 	}
-	var out []string
+	var own, out []string
 	for _, g := range strings.Split(all.String(), "\n\n") {
-		if strings.Contains(g, `"`+jobLabel+`":"`+job+`"`) {
+		switch {
+		case !strings.Contains(g, `"`+jobLabel+`":"`+job+`"`):
+		case strings.Contains(g, loopFrame):
+			own = append(own, g)
+		default:
 			out = append(out, g)
 		}
 	}
 	const most = 16 << 10
-	s := strings.Join(out, "\n\n")
+	s := strings.Join(append(own, out...), "\n\n")
 	return s[:min(len(s), most)]
 }

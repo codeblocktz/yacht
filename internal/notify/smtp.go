@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -73,11 +74,12 @@ type smtpMailer struct {
 	tlsConfig *tls.Config
 }
 
-// smtpTimeout bounds a send over implicit TLS, which net/smtp's SendMail
-// would leave unbounded: a sign-in waits on it.
-const smtpTimeout = 30 * time.Second
+// smtpTimeout bounds a send, from the dial to the relay's goodbye, which
+// net/smtp's own SendMail leaves unbounded: a sign-in waits on it, and so do
+// background jobs. A variable so a test need not wait.
+var smtpTimeout = time.Minute
 
-func (m *smtpMailer) Send(_ context.Context, msg Message) error {
+func (m *smtpMailer) Send(ctx context.Context, msg Message) error {
 	if err := msg.Validate(); err != nil {
 		return err
 	}
@@ -92,36 +94,61 @@ func (m *smtpMailer) Send(_ context.Context, msg Message) error {
 		auth = smtp.PlainAuth("", m.cfg.Username, m.cfg.Password, host)
 	}
 
-	if !m.implicitTLS {
-		if err := smtp.SendMail(m.cfg.Addr, auth, m.from.Address,
-			[]string{msg.To}, m.wire(msg)); err != nil {
-			return fmt.Errorf("notify: smtp send: %w", err)
+	ctx, cancel := context.WithTimeout(ctx, smtpTimeout)
+	defer cancel()
+	if err := m.send(ctx, host, auth, msg); err != nil {
+		if ctx.Err() != nil {
+			// The connection was closed under it; this is why.
+			err = ctx.Err()
 		}
-		return nil
-	}
-	if err := m.sendImplicitTLS(host, auth, msg); err != nil {
 		return fmt.Errorf("notify: smtp send: %w", err)
 	}
 	return nil
 }
 
-// sendImplicitTLS is SendMail over a connection that is TLS from the start.
-func (m *smtpMailer) sendImplicitTLS(host string, auth smtp.Auth, msg Message) error {
+// send is net/smtp's SendMail, over a connection that ends with ctx and, on
+// port 465, is TLS from the start. Otherwise the relay is asked for STARTTLS
+// and given it when it offers it; when it does not, PlainAuth refuses to put
+// the password on the wire, unless the relay is this machine.
+func (m *smtpMailer) send(ctx context.Context, host string, auth smtp.Auth, msg Message) error {
 	cfg := m.tlsConfig
 	if cfg == nil {
 		cfg = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: smtpTimeout}, "tcp", m.cfg.Addr, cfg)
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", m.cfg.Addr)
 	if err != nil {
 		return err
 	}
-	_ = conn.SetDeadline(time.Now().Add(smtpTimeout))
+	// Closed when ctx ends, which ends whatever read or write is waiting.
+	defer context.AfterFunc(ctx, func() { raw.Close() })()
+	greeted := &heloConn{Conn: raw}
+	var conn net.Conn = greeted
+	if m.implicitTLS {
+		conn = tls.Client(raw, cfg)
+	}
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
 		conn.Close()
 		return err
 	}
 	defer c.Close()
+	if !m.implicitTLS {
+		if err := c.Hello("localhost"); err != nil {
+			return err
+		}
+		if ok, _ := c.Extension("STARTTLS"); ok {
+			if err := c.StartTLS(cfg); err != nil {
+				return err
+			}
+		}
+		// A relay that knows only HELO names no extensions, and SendMail sends
+		// to it without logging in.
+		if greeted.helo {
+			auth = nil
+		} else if ok, _ := c.Extension("AUTH"); auth != nil && !ok {
+			return errors.New("smtp: server doesn't support AUTH")
+		}
+	}
 	if auth != nil {
 		if err := c.Auth(auth); err != nil {
 			return err
@@ -144,6 +171,20 @@ func (m *smtpMailer) sendImplicitTLS(host string, auth smtp.Auth, msg Message) e
 		return err
 	}
 	return c.Quit()
+}
+
+// heloConn notices that the relay refused EHLO and was greeted with HELO
+// instead, which net/smtp keeps to itself.
+type heloConn struct {
+	net.Conn
+	helo bool
+}
+
+func (c *heloConn) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("HELO ")) {
+		c.helo = true
+	}
+	return c.Conn.Write(p)
 }
 
 // wire builds the RFC 5322 message.

@@ -41,11 +41,14 @@ SET pending_at = now(), pending_revision = excluded.pending_revision;
 
 -- name: ListAdmissiblePushes :many
 -- Pushes waiting behind a deploy that has since ended. An app whose deploy is
--- still live is left out, rather than tried and refused every half second.
+-- still live is left out, rather than tried and refused every half second, and
+-- so are those the caller is holding back: they would fill the limit in front
+-- of the ones that can go.
 SELECT sqlc.embed(a), h.pending_revision
 FROM app_hooks h
 JOIN apps a ON a.id = h.app_id AND a.owner_id = h.owner_id
 WHERE h.pending_at IS NOT NULL
+  AND h.app_id <> ALL (coalesce(@held_back::uuid[], '{}'))
   AND NOT EXISTS (
       SELECT 1 FROM deployment_operations o
       WHERE o.app_id = h.app_id

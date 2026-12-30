@@ -463,3 +463,52 @@ func TestAPassThatCannotReadTheReservationsChecksNothing(t *testing.T) {
 		t.Errorf("the claim was checked anyway: state %q, last checked %v", row.State, row.LastCheckedAt)
 	}
 }
+
+// firstPanics panics on the first host it is asked for, every time.
+type firstPanics struct {
+	fakeResolver
+	bad *string
+}
+
+func (f firstPanics) LookupCNAME(ctx context.Context, host string) (string, error) {
+	if *f.bad == "" {
+		*f.bad = host
+	}
+	if *f.bad == host {
+		panic("a nil the answer did not expect")
+	}
+	return f.fakeResolver.LookupCNAME(ctx, host)
+}
+
+// One domain whose check panics leaves the ones after it checked.
+func TestADomainThatPanicsLeavesTheRestChecked(t *testing.T) {
+	ctx := context.Background()
+	pool := testPool(t)
+	a := seedApp(t, pool, "test-check-panic", "web", "ns-test-check-panic")
+	q := dbgen.New(pool)
+	res := fakeResolver{cname: map[string]string{}}
+	ids := map[string]uuid.UUID{}
+	for _, host := range []string{"one.panic.test", "two.panic.test", "three.panic.test"} {
+		c, err := AddCustom(ctx, q, a.OwnerID, a.ID, host, "edge.domain.test", Reservations{AppDomain: "apps.domain.test"})
+		if err != nil {
+			t.Fatalf("AddCustom: %v", err)
+		}
+		res.cname[host], ids[host] = "edge.domain.test.", c.ID
+	}
+	var bad string
+	if err := checkerFor(t, firstPanics{res, &bad}, &fakeRouter{}, dbNow(t, pool)).Pass(ctx); err != nil {
+		t.Fatalf("Pass: %v", err)
+	}
+	if bad == "" {
+		t.Fatal("nothing was looked up")
+	}
+	for host, id := range ids {
+		row, err := q.GetCustomDomain(ctx, dbgen.GetCustomDomainParams{OwnerID: a.OwnerID, ID: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (State(row.State) == StateVerified) == (host == bad) {
+			t.Errorf("%s is %s, after %s panicked", host, row.State, bad)
+		}
+	}
+}

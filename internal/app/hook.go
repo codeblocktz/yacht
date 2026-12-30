@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
 
@@ -366,28 +367,31 @@ func (s *Service) admitPush(ctx context.Context, a App, revision string) error {
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("app: commit push admission: %w", err)
 	}
+	s.pushBackoff.cleared(a.ID)
 	return nil
 }
+
+// pendingPushBatch is how many waiting pushes one pass admits.
+const pendingPushBatch = 20
 
 // admitPendingPushes admits pushes that arrived during a deploy which has
 // since ended. Called from the admission loop, so it runs wherever deploys do.
 func (s *Service) admitPendingPushes(ctx context.Context) error {
-	rows, err := s.q.ListAdmissiblePushes(ctx, 20)
+	rows, err := s.q.ListAdmissiblePushes(ctx, dbgen.ListAdmissiblePushesParams{
+		HeldBack: s.pushBackoff.waiting(), ResultLimit: pendingPushBatch,
+	})
 	if err != nil {
 		return fmt.Errorf("app: list waiting pushes: %w", err)
 	}
 	for _, row := range rows {
 		a := toApp(row.App)
-		if s.pushBackoff.waiting(a.ID) {
-			continue
-		}
-		err := s.guard.Each(ctx, "deploy admission", a.Name, func() error {
+		err := s.guard.Each(ctx, "deploy admission", "the waiting push of "+ofTeam(a.Name, a.OwnerID), func() error {
 			return s.admitPendingPush(ctx, a, row.PendingRevision)
 		})
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, guard.ErrHeldBack) {
 			// Its own trouble: it waits, longer each time, and the pushes
 			// behind it have their turn.
 			s.pushBackoff.failed(a.ID)
@@ -414,7 +418,6 @@ func (s *Service) admitPendingPush(ctx context.Context, a App, revision string) 
 		s.pushBackoff.failed(a.ID)
 		return nil
 	}
-	s.pushBackoff.cleared(a.ID)
 	err = s.admitPush(actx, a, revision)
 	switch {
 	case errors.Is(err, ErrOperationInFlight):
@@ -467,9 +470,10 @@ func (s *Service) dropQueuedPush(ctx context.Context, a App, revision, result st
 	s.log.Info("queued push refused", slog.String("app", a.Name), slog.String("revision", revision))
 }
 
-// pushBackoff is how long each app's queued push waits before the wrapper
-// is asked about it again, after it could not decide: doubling from a few
-// seconds to a few minutes, and forgotten once it answers.
+// pushBackoff is how long each app's queued push waits before it is tried
+// again, after the wrapper could not decide on it or it could not be
+// admitted: doubling from a few seconds to a few minutes, and forgotten once
+// a push of the app is admitted.
 type pushBackoff struct {
 	mu   sync.Mutex
 	next map[uuid.UUID]backoffState
@@ -485,11 +489,23 @@ const (
 	backoffMost  = 5 * time.Minute
 )
 
-func (b *pushBackoff) waiting(app uuid.UUID) bool {
+// waiting is the apps whose push is not to be tried yet. One whose wait ended
+// long ago and that has not failed since is forgotten: it was dropped, or its
+// app deleted.
+func (b *pushBackoff) waiting() []uuid.UUID {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	st, ok := b.next[app]
-	return ok && time.Now().Before(st.until)
+	now := time.Now()
+	var apps []uuid.UUID
+	for app, st := range b.next {
+		switch {
+		case now.Before(st.until):
+			apps = append(apps, app)
+		case now.Sub(st.until) > time.Hour:
+			delete(b.next, app)
+		}
+	}
+	return apps
 }
 
 func (b *pushBackoff) failed(app uuid.UUID) {
