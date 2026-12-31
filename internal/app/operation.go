@@ -998,11 +998,17 @@ func (s *Service) verifyRollout(
 	// The settle window comes on top of the budget, so a version that is
 	// ready at the last moment of its healthcheck timeout is still watched
 	// for the whole window rather than passed for want of time.
-	remaining := time.Until(started.Add(budget + s.opts.RolloutSettle))
-	if remaining <= 0 {
-		remaining = time.Nanosecond
-	}
-	verify, cancel := context.WithTimeout(ctx, remaining)
+	//
+	// Looks are a poll interval apart, so the one that ends the window can
+	// fall after both are over. A version still in its window then is watched
+	// to the end of it: given up on at the stroke, one that was up all along
+	// was said never to have answered, and the one before was put back.
+	giveUp := time.NewTimer(time.Until(started.Add(budget + s.opts.RolloutSettle)))
+	defer giveUp.Stop()
+	over := false
+	// No look at the cluster, though, may hang for ever.
+	verify, cancel := context.WithDeadline(ctx,
+		started.Add(budget+s.opts.RolloutSettle+recoveredRolloutObservationTimeout))
 	defer cancel()
 	ticker := time.NewTicker(s.opts.RolloutPollInterval)
 	defer ticker.Stop()
@@ -1013,6 +1019,7 @@ func (s *Service) verifyRollout(
 	var healthySince time.Time
 	var restarts int32
 	for {
+		looked := time.Now()
 		status, err := s.orch.AppStatus(verify, a.Ref())
 		if err == nil {
 			last = status
@@ -1025,7 +1032,7 @@ func (s *Service) verifyRollout(
 			}
 			switch {
 			case healthy && healthySince.IsZero():
-				if time.Since(started) > budget {
+				if looked.Sub(started) > budget {
 					return s.rolloutTimedOut(ctx, a, budget, ready, status)
 				}
 				healthySince, restarts = time.Now(), status.Restarts
@@ -1047,12 +1054,20 @@ func (s *Service) verifyRollout(
 			return fmt.Errorf("%w: %v", ErrClusterObservation, err)
 		}
 
+		if over && healthySince.IsZero() {
+			return s.rolloutTimedOut(ctx, a, budget, ready, last)
+		}
 		select {
 		case <-verify.Done():
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return s.rolloutTimedOut(ctx, a, budget, ready, last)
+		case <-giveUp.C:
+			over = true
+			if healthySince.IsZero() {
+				return s.rolloutTimedOut(ctx, a, budget, ready, last)
+			}
 		case <-ticker.C:
 		}
 	}
