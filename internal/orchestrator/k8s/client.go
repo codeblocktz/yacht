@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	metricsv "k8s.io/metrics/pkg/client/clientset/versioned"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 )
 
@@ -73,6 +74,10 @@ type Orchestrator struct {
 
 	log *slog.Logger
 }
+
+// guard runs what a call starts beside itself: a panic there has no caller to
+// recover it, and becomes that call's error instead.
+func (o *Orchestrator) guard() guard.Guard { return guard.Guard{Log: o.log} }
 
 // Compile-time check that this satisfies the seam.
 var _ orchestrator.Orchestrator = (*Orchestrator)(nil)

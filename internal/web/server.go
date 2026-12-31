@@ -728,7 +728,7 @@ func New(opts Options) (*Server, error) {
 // forget, and the forgotten one is the security bug.
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
-	r.Use(chimw.RequestID, chimw.RealIP, chimw.Recoverer, s.securityHeaders, s.csrfProtect, memoOperator)
+	r.Use(chimw.RequestID, chimw.Recoverer, s.securityHeaders, s.csrfProtect, memoOperator)
 
 	// A trailing slash is the same page. /apps used to answer it because it was
 	// a mounted subtree; the groups below are flat, so it is stated here instead

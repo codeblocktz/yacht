@@ -263,10 +263,10 @@ func (s *Service) drain(ctx context.Context) {
 	}
 	for _, d := range rows {
 		s.sending.Add(1)
-		go func() {
+		s.guard.Go("webhook delivery", func() {
 			defer s.sending.Done()
 			s.send(context.WithoutCancel(ctx), d)
-		}()
+		})
 	}
 }
 
@@ -280,7 +280,12 @@ func (s *Service) send(ctx context.Context, d dbgen.WebhookDelivery) {
 		// there is nothing to record against.
 		return
 	}
-	res := s.attempt(ctx, row, d)
+	var res attemptResult
+	// Counted as an attempt like any other, so a delivery that cannot be sent
+	// runs out of them rather than being claimed again for ever.
+	if err := s.guard.Once("webhook delivery", func() { res = s.attempt(ctx, row, d) }); err != nil {
+		res = attemptResult{retry: true, err: err.Error()}
+	}
 	attempts := int(d.Attempts) + 1
 	status, next := StatusSucceeded, time.Now()
 	if !res.ok {

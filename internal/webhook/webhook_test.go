@@ -479,3 +479,22 @@ func TestAnAppStartingToCrashIsSaidOnce(t *testing.T) {
 		t.Fatalf("a second crash after recovering sent %d in all, want 2", n)
 	}
 }
+
+type panickingTransport struct{}
+
+func (panickingTransport) RoundTrip(*http.Request) (*http.Response, error) { panic("a nil response") }
+
+// A delivery whose sending panics is an attempt that failed: it waits its turn
+// and runs out of them, rather than being claimed and panicking for ever.
+func TestADeliveryThatPanicsIsAnAttempt(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, "hook-panic", true)
+	w, _ := f.hook(t, newReceiver(t).srv.URL, []string{app.EventDeploySucceeded})
+	f.svc.client = &http.Client{Transport: panickingTransport{}}
+	f.emit(app.EventDeploySucceeded)
+	f.svc.Drain(ctx)
+	ds, _ := f.svc.Deliveries(ctx, f.team, w.ID, 10)
+	if len(ds) != 1 || ds[0].Status != StatusPending || ds[0].Attempts != 1 {
+		t.Fatalf("after a panic = %+v, want pending after one attempt", ds)
+	}
+}

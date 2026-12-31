@@ -152,7 +152,10 @@ func (s *Service) joinWake(a App, by string) *wakeCall {
 		// Detached from whoever started it, and bounded by the timeout alone.
 		ctx, cancel := context.WithTimeout(context.Background(), s.opts.WakeTimeout)
 		defer cancel()
-		c.err = s.runWake(ctx, a.OwnerID, a.ID, by)
+		// Whatever happens to it, everybody waiting on the wake is answered.
+		if err := s.guard.Once("wake", func() { c.err = s.runWake(ctx, a.OwnerID, a.ID, by) }); err != nil {
+			c.err = err
+		}
 		s.wakesMu.Lock()
 		delete(s.wakes, a.ID)
 		s.wakesMu.Unlock()
@@ -190,9 +193,15 @@ func (s *Service) runWake(ctx context.Context, ownerID string, id uuid.UUID, by 
 	s.log.Info("waking app", slog.String("app", a.Name), slog.String("owner", a.OwnerID),
 		slog.String("by", by))
 
-	err = s.applyApp(ctx, waking)
-	if err == nil {
-		err = s.awaitReady(ctx, waking)
+	// Guarded here as well as around the whole wake: the app is marked waking
+	// now, and a panic has to put it back to sleep like any other failure, or
+	// nothing could wake it until settleStaleWakes did.
+	if panicked := s.guard.Once("wake", func() {
+		if err = s.applyApp(ctx, waking); err == nil {
+			err = s.awaitReady(ctx, waking)
+		}
+	}); panicked != nil {
+		err = panicked
 	}
 	if errors.Is(err, errWakeOvertaken) {
 		return nil

@@ -32,6 +32,7 @@ import (
 	"github.com/codeblocktz/yacht/internal/domain"
 	"github.com/codeblocktz/yacht/internal/egress"
 	"github.com/codeblocktz/yacht/internal/github"
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/secret"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
@@ -409,6 +410,10 @@ type Options struct {
 	// edge does. Nil tells nobody.
 	Routes RouteObserver
 
+	// OnPanic is told of a panic in the service's background work, which is
+	// logged whether or not anybody is told. See guard.Guard.
+	OnPanic func(guard.Panic)
+
 	// GitHub is the install's GitHub App. Nil means there is none: a
 	// repository is a pasted URL, cloned anonymously, and nothing about
 	// connecting GitHub is offered.
@@ -458,6 +463,9 @@ type Service struct {
 	orch orchestrator.Orchestrator
 	log  *slog.Logger
 	opts Options
+	// guard runs what the service starts in the background, so a panic in it
+	// ends that work and not the process.
+	guard guard.Guard
 
 	builder   Builder
 	images    Images
@@ -568,6 +576,7 @@ func NewService(
 	}
 	s := &Service{
 		pool: pool, q: dbgen.New(pool), orch: orch, log: log, opts: opts,
+		guard:  guard.Guard{Log: log, OnPanic: opts.OnPanic},
 		keeper: opts.Keeper, resolver: opts.Resolver,
 		builder: opts.Builder, images: opts.Images, manifests: opts.Manifests, buckets: opts.Buckets,
 		gh:   opts.GitHub,
@@ -1737,7 +1746,9 @@ func (s *Service) attachListed(ctx context.Context, apps []App, baseline bool) {
 	for i := range apps {
 		refs[i], names[i] = apps[i].Ref(), apps[i].Name
 	}
-	wg.Go(func() { statuses = s.listStatuses(ctx, refs, names) })
+	wg.Go(func() {
+		_ = s.guard.Once("read services' status", func() { statuses = s.listStatuses(ctx, refs, names) })
+	})
 	for i := range apps {
 		s.attachHost(ctx, &apps[i])
 		if baseline {
@@ -1804,7 +1815,9 @@ func (s *Service) Get(ctx context.Context, ownerID, name string) (App, error) {
 		wg     sync.WaitGroup
 	)
 	ref, name := a.Ref(), a.Name
-	wg.Go(func() { status, known = s.statusOf(ctx, ref, name) })
+	wg.Go(func() {
+		_ = s.guard.Once("read a service's status", func() { status, known = s.statusOf(ctx, ref, name) })
+	})
 	s.attachHost(ctx, &a)
 	s.attachBaseline(ctx, &a)
 	wg.Wait()
