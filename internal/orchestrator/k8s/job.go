@@ -202,6 +202,11 @@ func jobApply(spec orchestrator.JobSpec, labels map[string]string) *batchv1ac.Jo
 
 // JobState reads a job's outcome from the cluster.
 func (o *Orchestrator) JobState(ctx context.Context, namespace, name string) (orchestrator.JobState, error) {
+	if name == "" {
+		// Recorded before its Job was named, as BuildState has it: nothing
+		// runs under a name nobody stored.
+		return orchestrator.JobState{}, nil
+	}
 	job, err := o.client.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {

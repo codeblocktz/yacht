@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/codeblocktz/yacht/internal/app"
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
 
@@ -231,6 +232,7 @@ func (s *Service) Run(ctx context.Context) {
 	prune := time.NewTicker(time.Hour)
 	defer prune.Stop()
 	for {
+		guard.Alive(ctx, s.opts.Interval)
 		s.drain(ctx)
 		select {
 		case <-ctx.Done():

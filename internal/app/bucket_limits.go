@@ -265,7 +265,10 @@ func (s *Service) limitBuckets(ctx context.Context, heal bool) {
 		})
 		for _, i := range order {
 			if limits[i] != rows[i].LimitBytes || heal {
-				s.setBucketLimit(ctx, rows[i], limits[i])
+				_ = s.guard.Each(ctx, "buckets", "the limit of "+ofTeam(rows[i].Name, rows[i].OwnerID), func() error {
+					s.setBucketLimit(ctx, rows[i], limits[i])
+					return nil
+				})
 			}
 		}
 		return nil
@@ -383,6 +386,7 @@ func (s *Service) RunBuckets(ctx context.Context, zone string) {
 	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
+		guard.Alive(ctx, bucketMeasureInterval)
 		select {
 		case <-ctx.Done():
 			return
@@ -417,7 +421,10 @@ func (s *Service) bucketPass(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		s.measureAndKeep(ctx, row)
+		_ = s.guard.Each(ctx, "buckets", ofTeam(row.Name, row.OwnerID), func() error {
+			s.measureAndKeep(ctx, row)
+			return nil
+		})
 	}
 	s.limitBuckets(ctx, true)
 	if rows, err = s.q.ListBuckets(ctx); err != nil {
@@ -425,7 +432,10 @@ func (s *Service) bucketPass(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		s.endUploadsPastLimit(ctx, row)
+		_ = s.guard.Each(ctx, "buckets", "the unfinished uploads of "+ofTeam(row.Name, row.OwnerID), func() error {
+			s.endUploadsPastLimit(ctx, row)
+			return nil
+		})
 	}
 }
 

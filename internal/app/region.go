@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -845,6 +846,7 @@ func (s *Service) RunRegionBackfill(ctx context.Context) {
 	tick := time.NewTicker(regionBackfillInterval)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, regionBackfillInterval)
 		if _, err := s.BackfillRegions(ctx); err != nil && ctx.Err() == nil {
 			s.log.Warn("could not record apps' regions", slog.String("error", err.Error()))
 		}
@@ -926,6 +928,7 @@ func (s *Service) BackfillRegions(ctx context.Context) (int, error) {
 		def = ""
 	}
 	recorded := 0
+	var failed []error
 	for _, a := range unplaced {
 		var region string
 		switch where := running[key{a.Namespace, a.Name}]; {
@@ -945,7 +948,9 @@ func (s *Service) BackfillRegions(ctx context.Context) (int, error) {
 			OwnerID: a.OwnerID, ID: a.ID, Region: &region,
 		})
 		if err != nil {
-			return recorded, fmt.Errorf("app: record region of %s: %w", a.Name, err)
+			// The others are still recorded; this one is tried again.
+			failed = append(failed, fmt.Errorf("app: record region of %s: %w", a.Name, err))
+			continue
 		}
 		if n == 0 {
 			continue
@@ -955,5 +960,5 @@ func (s *Service) BackfillRegions(ctx context.Context) (int, error) {
 			slog.String("app", a.Name), slog.String("region", region))
 		s.notifyRoutes(RouteChange{Kind: RouteChangeApp, OwnerID: a.OwnerID, AppID: a.ID, App: a.Name})
 	}
-	return recorded, nil
+	return recorded, errors.Join(failed...)
 }

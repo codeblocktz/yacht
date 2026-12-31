@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -72,6 +73,10 @@ type Orchestrator struct {
 	// it after the pass that brought everything into line with the new one.
 	isolating sync.RWMutex
 
+	// pause waits, and stops waiting when its context ends. Tests replace it,
+	// to see what was waited for without waiting.
+	pause func(context.Context, time.Duration) error
+
 	log *slog.Logger
 }
 
@@ -132,7 +137,7 @@ func NewWithClient(client kubernetes.Interface, log *slog.Logger) *Orchestrator 
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Orchestrator{client: client, log: log, isolation: orchestrator.Isolation{}.OrDefault()}
+	return &Orchestrator{client: client, log: log, isolation: orchestrator.Isolation{}.OrDefault(), pause: pauseFor}
 }
 
 // WithMetrics attaches a metrics client, enabling utilisation reporting.

@@ -503,8 +503,10 @@ type Querier interface {
 	LastMailSent(ctx context.Context) (time.Time, error)
 	ListAPITokens(ctx context.Context, ownerID string) ([]ListAPITokensRow, error)
 	// Pushes waiting behind a deploy that has since ended. An app whose deploy is
-	// still live is left out, rather than tried and refused every half second.
-	ListAdmissiblePushes(ctx context.Context, resultLimit int32) ([]ListAdmissiblePushesRow, error)
+	// still live is left out, rather than tried and refused every half second, and
+	// so are those the caller is holding back: they would fill the limit in front
+	// of the ones that can go.
+	ListAdmissiblePushes(ctx context.Context, arg ListAdmissiblePushesParams) ([]ListAdmissiblePushesRow, error)
 	// Every team's apps at once, for the operator's list of teams.
 	//
 	// The one query here with no owner_id filter, and deliberately: the page it
@@ -591,9 +593,12 @@ type Querier interface {
 	ListDeploymentOperations(ctx context.Context, arg ListDeploymentOperationsParams) ([]DeploymentOperation, error)
 	ListDeployments(ctx context.Context, arg ListDeploymentsParams) ([]Deployment, error)
 	ListDomainsByApp(ctx context.Context, appID uuid.UUID) ([]Domain, error)
-	// Every database whose daily backup is on and has not been taken, or tried,
-	// in the last day — less a few minutes, so a schedule that ran at 03:00:05
-	// yesterday still runs at about 03:00 today rather than drifting later.
+	// Every database whose daily backup is on and has not succeeded in the last
+	// day — less a few minutes, so a schedule that ran at 03:00:05 yesterday still
+	// runs at about 03:00 today rather than drifting later. A failed scheduled run
+	// retries after a one-hour cooldown, up to three failed attempts per day, so a
+	// transient failure recovers the same day while a broken database does not
+	// loop forever.
 	ListDueDatabaseBackups(ctx context.Context) ([]ListDueDatabaseBackupsRow, error)
 	ListEnvironments(ctx context.Context, arg ListEnvironmentsParams) ([]Environment, error)
 	// The scheduled backups past the number kept, oldest last. Only succeeded
@@ -880,8 +885,9 @@ type Querier interface {
 	SetClaimedOperationRelease(ctx context.Context, arg SetClaimedOperationReleaseParams) (int64, error)
 	SetClusterJoin(ctx context.Context, arg SetClusterJoinParams) (ClusterJoin, error)
 	// The object and the Job are named after the row, so they are set once it
-	// exists: the name is what lets a settler in any engine process find both.
-	SetDatabaseBackupJob(ctx context.Context, arg SetDatabaseBackupJobParams) error
+	// exists: the name is what lets a settler in any engine process find both. No
+	// row is one a settler has given up on meanwhile, and its Job is not made.
+	SetDatabaseBackupJob(ctx context.Context, arg SetDatabaseBackupJobParams) (int64, error)
 	SetDatabaseBackupSchedule(ctx context.Context, arg SetDatabaseBackupScheduleParams) error
 	// The release's image becomes the deployment's: for a deploy that built,
 	// the first moment there is one to name.
@@ -891,6 +897,8 @@ type Querier interface {
 	SetPlatformDNS(ctx context.Context, arg SetPlatformDNSParams) (PlatformDn, error)
 	SetPlatformRegistry(ctx context.Context, arg SetPlatformRegistryParams) (PlatformRegistry, error)
 	SetProjectPREnvironments(ctx context.Context, arg SetProjectPREnvironmentsParams) (int64, error)
+	// Never over ready: another replica may have finished the app while this one
+	// was failing at it.
 	SetReleaseBackfillState(ctx context.Context, arg SetReleaseBackfillStateParams) (int64, error)
 	// Switching team ends any impersonation, in the same statement. Somebody who
 	// picks one of their own teams has said which team they mean to be in; leaving

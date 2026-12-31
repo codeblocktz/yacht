@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/registry"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
@@ -67,22 +68,26 @@ func (s *Service) ReconcileBuilds(ctx context.Context) error {
 		if time.Since(row.StartedAt) < buildGrace {
 			continue
 		}
-
-		state, err := s.builder.BuildState(ctx, row.JobName)
-		if err != nil {
-			// The cluster not answering is not evidence a build died. Left
-			// alone: the next pass asks again, and marking it failed here
-			// would turn an unreachable API server into a wave of failed
-			// deployments.
-			s.log.Warn("could not read a build's state",
-				slog.String("job", row.JobName), slog.String("error", err.Error()))
-			continue
-		}
-		if state.Found && !state.Done {
-			continue
-		}
-
-		if s.settleBuild(ctx, buildRecord(row), state) {
+		b := buildRecord(row)
+		// No deploy goes on for longer, whatever its Job would say.
+		over := time.Since(row.StartedAt) > deployTimeout
+		if s.settleGuarded(ctx, b, &over, func() bool {
+			state, err := s.builder.BuildState(ctx, row.JobName)
+			if err != nil {
+				// The cluster not answering is not evidence a build died. Left
+				// alone: the next pass asks again, and marking it failed here
+				// would turn an unreachable API server into a wave of failed
+				// deployments.
+				s.log.Warn("could not read a build's state",
+					slog.String("job", row.JobName), slog.String("error", err.Error()))
+				return false
+			}
+			if state.Found && !state.Done {
+				return false
+			}
+			over = true
+			return s.settleBuild(ctx, b, state)
+		}) {
 			settled++
 		}
 	}
@@ -138,8 +143,11 @@ func (s *Service) recoverMissingBuildRows(ctx context.Context) error {
 	}
 	rows.Close()
 	for _, candidate := range candidates {
-		err := s.resetMissingBuildRow(ctx, candidate.ownerID, candidate.id)
-		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrOperationRecoveryPending) {
+		err := s.guard.Each(ctx, "build reconciler", "the operation "+candidate.id.String(), func() error {
+			return s.resetMissingBuildRow(ctx, candidate.ownerID, candidate.id)
+		})
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrOperationRecoveryPending) ||
+			errors.Is(err, guard.ErrHeldBack) {
 			continue
 		}
 		if err != nil && ctx.Err() != nil {
@@ -270,16 +278,18 @@ func (s *Service) settleFinishedBuildOperations(ctx context.Context) (int, error
 				Status: row.Status, Message: row.Message, Image: row.Image,
 				CommitSha: row.CommitSha, JobName: row.JobName, StartedAt: row.StartedAt,
 			}
-			var done bool
-			switch b.Status {
-			case BuildSucceeded:
-				done = s.resumePushedBuild(ctx, b)
-			case BuildFailed:
-				// The reason the worker wrote is the one the deploy would
-				// have failed with.
-				done = s.failInterruptedBuild(ctx, b, cmp.Or(b.Message, "the build failed"))
-			}
-			if done {
+			over := true
+			if s.settleGuarded(ctx, b, &over, func() bool {
+				switch b.Status {
+				case BuildSucceeded:
+					return s.resumePushedBuild(ctx, b)
+				case BuildFailed:
+					// The reason the worker wrote is the one the deploy would
+					// have failed with.
+					return s.failInterruptedBuild(ctx, b, cmp.Or(b.Message, "the build failed"))
+				}
+				return false
+			}) {
 				settled++
 			}
 			afterStarted, afterID = row.OperationStageStartedAt, row.OperationID
@@ -288,6 +298,28 @@ func (s *Service) settleFinishedBuildOperations(ctx context.Context) (int, error
 			return settled, nil
 		}
 	}
+}
+
+// settleGuarded settles one build, and fails it when settling it panicked.
+// Left as it was it would panic again on every pass, for ever, with its app
+// taking no other deploy and one of the install's few build slots taken.
+//
+// Only once the build is over, which settle finds out as it goes: a panic
+// while asking after a Job says nothing about the Job.
+func (s *Service) settleGuarded(ctx context.Context, b buildRecord, over *bool, settle func() bool) (done bool) {
+	about := cmp.Or(b.JobName, "a build with no job") + " for deployment " + b.DeploymentID.String()
+	err := s.guard.Each(ctx, "build reconciler", about, func() error {
+		done = settle()
+		return nil
+	})
+	if !errors.Is(err, guard.ErrPanicked) || !*over {
+		return done
+	}
+	_ = s.guard.Each(ctx, "build reconciler", "failing "+about, func() error {
+		done = s.failInterruptedBuild(ctx, b, guard.ErrPanicked.Error())
+		return nil
+	})
+	return done
 }
 
 // settleBuild writes the end of a build the cluster says is over. A failed or
@@ -537,6 +569,7 @@ func (s *Service) RunReconciler(ctx context.Context) {
 	defer tick.Stop()
 
 	for {
+		guard.Alive(ctx, ReconcileInterval)
 		if err := s.ReconcileBuilds(ctx); err != nil {
 			s.log.Warn("reconcile builds", slog.String("error", err.Error()))
 		}

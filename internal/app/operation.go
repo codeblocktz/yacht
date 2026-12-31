@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -1209,19 +1210,31 @@ func (s *Service) executeRecoveredBuildOperation(ctx context.Context, op Operati
 // Deferred by the function holding op, not around it: each stage is recorded
 // in that function's own copy, and the store refuses an ending from any other.
 //
-// A build is left alone. Its Job goes on in the cluster without this process,
-// and the reconciler settles it as it does one whose worker went away.
+// A build that is recorded is left alone. Its Job goes on in the cluster
+// without this process, and the reconciler settles it as it does one whose
+// worker went away. One that panicked before it was recorded has no Job, and
+// the reconciler would only queue it to be claimed again: it fails here.
 func (s *Service) failPanickedOperation(ctx context.Context, op *Operation, failed *error) {
 	p := recover()
 	if p == nil {
 		return
 	}
 	*failed = s.guard.Recovered("deploy", p)
-	if op.Status == OperationBuilding {
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
+	if op.Status == OperationBuilding {
+		_, err := s.q.GetBuildMetaForDeployment(ctx, dbgen.GetBuildMetaForDeploymentParams{
+			OwnerID: op.OwnerID, DeploymentID: op.DeploymentID,
+		})
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			// Queued again when its lease runs out, and decided then.
+			s.log.Error("could not read the build of a deploy that panicked", "operation_id", op.ID, "error", err)
+			return
+		}
+	}
 	if err := s.completeOperation(ctx, *op, *failed); err != nil && !errors.Is(err, *failed) {
 		s.log.Error("could not fail a deploy that panicked", "operation_id", op.ID, "error", err)
 	}
@@ -1349,6 +1362,7 @@ func (s *Service) RunOperationAdmission(ctx context.Context) {
 	tick := time.NewTicker(500 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, time.Second)
 		if err := s.reclaimOperations(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Warn("operation reclaim paused", "error", err)
 		}
@@ -1358,6 +1372,7 @@ func (s *Service) RunOperationAdmission(ctx context.Context) {
 			s.log.Warn("waiting push admission paused", "error", err)
 		}
 		for {
+			guard.Alive(ctx, time.Second)
 			op, err := s.ClaimOperation(ctx)
 			if errors.Is(err, ErrNotFound) {
 				break

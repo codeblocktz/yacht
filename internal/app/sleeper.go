@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -31,6 +32,7 @@ func (s *Service) RunSleeper(ctx context.Context) {
 	tick := time.NewTicker(s.opts.SleepCheckInterval)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, s.opts.SleepCheckInterval)
 		if err := s.SleepIdleApps(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Warn("looking for idle apps paused", slog.String("error", err.Error()))
 		}
@@ -67,7 +69,9 @@ func (s *Service) SleepIdleApps(ctx context.Context) error {
 		return nil
 	}
 	for _, row := range rows {
-		if err := s.sleepIfIdle(ctx, row, counts); err != nil {
+		if err := s.guard.Each(ctx, "app sleeper", ofTeam(row.App.Name, row.App.OwnerID), func() error {
+			return s.sleepIfIdle(ctx, row, counts)
+		}); err != nil && !errors.Is(err, guard.ErrHeldBack) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -168,22 +172,25 @@ func (s *Service) settleStaleWakes(ctx context.Context) {
 		return
 	}
 	for _, row := range rows {
-		a := toApp(row)
-		s.wakesMu.Lock()
-		_, mine := s.wakes[a.ID]
-		s.wakesMu.Unlock()
-		if mine {
-			continue
-		}
-		status, err := s.orch.AppStatus(ctx, a.Ref())
-		if err == nil && status.Desired > 0 && status.Ready > 0 {
-			if err := s.finishWake(ctx, a, WokeByRequest); err != nil {
-				s.log.Warn("finish an abandoned wake", slog.String("app", a.Name),
-					slog.String("error", err.Error()))
+		_ = s.guard.Each(ctx, "app sleeper", "the abandoned wake of "+ofTeam(row.Name, row.OwnerID), func() error {
+			a := toApp(row)
+			s.wakesMu.Lock()
+			_, mine := s.wakes[a.ID]
+			s.wakesMu.Unlock()
+			if mine {
+				return nil
 			}
-			continue
-		}
-		s.failWake(a, ErrWakeTimeout)
+			status, err := s.orch.AppStatus(ctx, a.Ref())
+			if err == nil && status.Desired > 0 && status.Ready > 0 {
+				if err := s.finishWake(ctx, a, WokeByRequest); err != nil {
+					s.log.Warn("finish an abandoned wake", slog.String("app", a.Name),
+						slog.String("error", err.Error()))
+				}
+				return nil
+			}
+			s.failWake(a, ErrWakeTimeout)
+			return nil
+		})
 	}
 }
 
@@ -197,7 +204,9 @@ func (s *Service) wakeStranded(ctx context.Context) error {
 	}
 	for _, row := range rows {
 		a := toApp(row)
-		if err := s.forceAwake(ctx, a, WokeByInstall); err != nil {
+		if err := s.guard.Each(ctx, "app sleeper", "waking "+ofTeam(a.Name, a.OwnerID), func() error {
+			return s.forceAwake(ctx, a, WokeByInstall)
+		}); err != nil && !errors.Is(err, guard.ErrHeldBack) {
 			s.log.Warn("wake a stranded app", slog.String("app", a.Name), slog.String("error", err.Error()))
 		}
 	}

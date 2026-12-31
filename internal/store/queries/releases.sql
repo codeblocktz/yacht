@@ -73,6 +73,8 @@ WHERE owner_id = @owner_id AND id = @app_id
 FOR UPDATE;
 
 -- name: SetReleaseBackfillState :execrows
+-- Never over ready: another replica may have finished the app while this one
+-- was failing at it.
 UPDATE app_release_backfills
 SET state = @state, last_error = @last_error,
     attempts = attempts + 1,
@@ -83,7 +85,7 @@ SET state = @state, last_error = @last_error,
         ELSE now()
     END,
     updated_at = now()
-WHERE owner_id = @owner_id AND app_id = @app_id;
+WHERE owner_id = @owner_id AND app_id = @app_id AND state <> 'ready';
 
 -- name: GetReleaseBackfillState :one
 SELECT * FROM app_release_backfills

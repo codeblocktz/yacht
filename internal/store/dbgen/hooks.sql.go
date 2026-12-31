@@ -167,14 +167,20 @@ SELECT a.id, a.owner_id, a.name, a.namespace, a.image, a.replicas, a.port, a.cpu
 FROM app_hooks h
 JOIN apps a ON a.id = h.app_id AND a.owner_id = h.owner_id
 WHERE h.pending_at IS NOT NULL
+  AND h.app_id <> ALL (coalesce($1::uuid[], '{}'))
   AND NOT EXISTS (
       SELECT 1 FROM deployment_operations o
       WHERE o.app_id = h.app_id
         AND o.status IN ('queued', 'claimed', 'building', 'applying', 'verifying')
   )
 ORDER BY h.pending_at
-LIMIT $1
+LIMIT $2
 `
+
+type ListAdmissiblePushesParams struct {
+	HeldBack    []uuid.UUID
+	ResultLimit int32
+}
 
 type ListAdmissiblePushesRow struct {
 	App             App
@@ -182,9 +188,11 @@ type ListAdmissiblePushesRow struct {
 }
 
 // Pushes waiting behind a deploy that has since ended. An app whose deploy is
-// still live is left out, rather than tried and refused every half second.
-func (q *Queries) ListAdmissiblePushes(ctx context.Context, resultLimit int32) ([]ListAdmissiblePushesRow, error) {
-	rows, err := q.db.Query(ctx, listAdmissiblePushes, resultLimit)
+// still live is left out, rather than tried and refused every half second, and
+// so are those the caller is holding back: they would fill the limit in front
+// of the ones that can go.
+func (q *Queries) ListAdmissiblePushes(ctx context.Context, arg ListAdmissiblePushesParams) ([]ListAdmissiblePushesRow, error) {
+	rows, err := q.db.Query(ctx, listAdmissiblePushes, arg.HeldBack, arg.ResultLimit)
 	if err != nil {
 		return nil, err
 	}

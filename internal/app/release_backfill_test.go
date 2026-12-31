@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/codeblocktz/yacht/internal/registry"
+	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
 
 type changingBackfillManifests struct {
@@ -283,5 +285,86 @@ func TestActivationFailureIsReturnedAndRecordedAsAFailedAttempt(t *testing.T) {
 	}
 	if status != DeployFailed || message == "" {
 		t.Fatalf("activation attempt = status %q, message %q", status, message)
+	}
+}
+
+// badTagManifests fails for every image but good ones.
+type badTagManifests struct {
+	staticManifests
+	fail func() error
+}
+
+func (m badTagManifests) ResolveDigest(ctx context.Context, ref string) (string, error) {
+	if !strings.HasSuffix(ref, ":good") {
+		return "", m.fail()
+	}
+	return m.staticManifests.ResolveDigest(ctx, ref)
+}
+
+// A pass takes so many apps, the longest due first. That many that keep
+// failing must not be the only ones ever taken.
+func TestABackfillFullOfAppsThatFailDoesNotStarveTheNext(t *testing.T) {
+	for name, fail := range map[string]func() error{
+		"panicking": func() error { panic("a nil the manifest did not expect") },
+		"failing":   func() error { return fmt.Errorf("reading the manifest: %w", context.DeadlineExceeded) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			s, _, pool := testService(t, Options{Manifests: badTagManifests{fail: fail}})
+			ownerID := owner(t, s, pool, "release-backfill-starved")
+			var bad uuid.UUID
+			for i := range 26 {
+				tag := "bad"
+				if i == 25 {
+					tag = "good"
+				}
+				id := seedBackfillCandidate(t, s, ownerID, fmt.Sprintf("a%02d", i), "registry.example/web:"+tag, "active")
+				if i == 0 {
+					bad = id
+				}
+				if _, err := pool.Exec(ctx, `UPDATE app_release_backfills
+					SET next_attempt_at = now() - interval '1 hour' + $2 * interval '1 second' WHERE app_id = $1`, id, i); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				_ = s.BackfillReleases(ctx)
+			}
+			good, err := s.Get(ctx, ownerID, "a25")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if good.ActiveReleaseID == nil {
+				t.Error("the app behind 25 that fail still has no release after two passes")
+			}
+			// Tried again, and soon: only not before the others.
+			row, err := s.q.GetReleaseBackfillState(ctx, dbgen.GetReleaseBackfillStateParams{OwnerID: ownerID, AppID: bad})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.State != BaselinePending || row.Attempts != 1 || row.LastError == "" || strings.Contains(row.LastError, "a nil") {
+				t.Errorf("one that fails is %s after %d attempts, %q", row.State, row.Attempts, row.LastError)
+			}
+		})
+	}
+}
+
+// A replica that fails at an app must not undo another's having finished it.
+func TestABackfillThatFailedIsNotPutBackOnceItIsReady(t *testing.T) {
+	ctx := context.Background()
+	s, _, pool := testService(t, Options{})
+	ownerID := owner(t, s, pool, "release-backfill-ready")
+	id := seedBackfillCandidate(t, s, ownerID, "web", "registry.example/web:v1", "active")
+	if err := s.BackfillReleases(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.q.SetReleaseBackfillState(ctx, dbgen.SetReleaseBackfillStateParams{
+		OwnerID: ownerID, AppID: id, State: BaselinePending, LastError: "late",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := s.q.GetReleaseBackfillState(ctx, dbgen.GetReleaseBackfillStateParams{OwnerID: ownerID, AppID: id})
+	if err != nil || row.State != BaselineReady {
+		t.Errorf("it is %s, %v; want ready", row.State, err)
 	}
 }

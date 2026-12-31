@@ -12,9 +12,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/codeblocktz/yacht/internal/backup"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
+	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
 
 // jobOrchestrator runs jobs by remembering them, and finishes them when a
@@ -481,5 +483,98 @@ func TestAFailedScheduledBackupRetriesAfterCooldownAndAlerts(t *testing.T) {
 	s.settleBackups(ctx, [16]byte{})
 	if len(alerts) != 3 {
 		t.Errorf("a succeeded backup sent an alert: got %d alerts, want 3", len(alerts))
+	}
+}
+
+// A process that stopped between recording a backup and naming its Job leaves
+// a row that says it runs. It is settled, or the database would never be backed
+// up again; but not while whoever recorded it may still be about to name it.
+func TestABackupWhoseJobWasNeverNamedIsSettledAfterAWhile(t *testing.T) {
+	ctx := context.Background()
+	var alerts []BackupFailure
+	s, orch, id := backupService(t, func(o *Options) {
+		o.OnBackupFailed = func(_ context.Context, f BackupFailure) { alerts = append(alerts, f) }
+	})
+	a, err := createAndDeploy(t, s, ctx, id, CreateInput{Source: SourcePostgres, Name: "pg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBackupSchedule(ctx, id, "pg", true); err != nil {
+		t.Fatal(err)
+	}
+	row, err := s.q.CreateDatabaseBackup(ctx, dbgen.CreateDatabaseBackupParams{
+		OwnerID: id, AppID: a.ID, Kind: BackupKindBackup, Trigger: BackupScheduled, Location: BackupOnVolume,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settleAt := func(age time.Duration) Backup {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, `UPDATE database_backups SET started_at = now() - make_interval(secs => $2)
+			WHERE id = $1`, row.ID, age.Seconds()); err != nil {
+			t.Fatal(err)
+		}
+		// Twice, as two replicas do.
+		s.settleBackups(ctx, [16]byte{})
+		s.settleBackups(ctx, [16]byte{})
+		got, err := s.q.GetDatabaseBackup(ctx, dbgen.GetDatabaseBackupParams{OwnerID: id, AppID: a.ID, ID: row.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return toBackup(got)
+	}
+	// Longer than a named Job that is not there is given.
+	if b := settleAt(2 * time.Minute); b.Status != BackupRunning {
+		t.Fatalf("a backup about to be named was settled as %s: %s", b.Status, b.Error)
+	}
+	if b := settleAt(unnamedBackupGrace + time.Second); b.Status != BackupFailed || b.Error == "" {
+		t.Fatalf("a backup never named is %s, %q; want failed", b.Status, b.Error)
+	}
+	if len(alerts) != 1 {
+		t.Errorf("the operators were told %d times, want once", len(alerts))
+	}
+
+	// Whoever recorded it, only slow, names it now: it is told that it is
+	// too late, makes no Job for a backup nobody will settle, and does not
+	// tell the operators a second time.
+	err = s.nameBackupJob(ctx, row.ID, "pg-backup-late", "somewhere")
+	if err == nil {
+		t.Fatal("a backup already settled was given a job")
+	}
+	if _, got := s.failBackup(ctx, a, toBackup(row), err); !errors.Is(got, err) || len(alerts) != 1 {
+		t.Errorf("failing it again = %v, with the operators told %d times", got, len(alerts))
+	}
+
+	// And the day's backup is taken, once the wait after a failure is over.
+	if _, err := s.pool.Exec(ctx, `UPDATE database_backups SET started_at = now() - interval '2 hours'`); err != nil {
+		t.Fatal(err)
+	}
+	s.startDueBackups(ctx)
+	if over, err := s.Backups(ctx, id, "pg"); err != nil || !over.Running || len(orch.jobs) != 1 {
+		t.Errorf("the next backup is running %v (%v), with %d jobs", over.Running, err, len(orch.jobs))
+	}
+}
+
+// The same through a whole start: settled by another replica before its Job is
+// named, a backup makes no Job.
+func TestABackupGivenUpOnWhileItStartsMakesNoJob(t *testing.T) {
+	ctx := context.Background()
+	s, orch, id := backupService(t, nil)
+	if _, err := createAndDeploy(t, s, ctx, id, CreateInput{Source: SourcePostgres, Name: "pg"}); err != nil {
+		t.Fatal(err)
+	}
+	drop := `DROP TRIGGER IF EXISTS settle_at_once ON database_backups; DROP FUNCTION IF EXISTS settle_at_once`
+	if _, err := s.pool.Exec(ctx, drop+`; CREATE FUNCTION settle_at_once() RETURNS trigger LANGUAGE plpgsql AS
+		$$ BEGIN UPDATE database_backups SET status = 'failed', finished_at = now() WHERE id = NEW.id; RETURN NULL; END $$;
+		CREATE TRIGGER settle_at_once AFTER INSERT ON database_backups
+		FOR EACH ROW EXECUTE FUNCTION settle_at_once()`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = s.pool.Exec(ctx, drop) })
+	if _, err := s.StartBackup(ctx, id, "pg", ""); err == nil {
+		t.Error("StartBackup said it started")
+	}
+	if len(orch.jobs) != 0 {
+		t.Errorf("%d jobs were made for a backup already settled", len(orch.jobs))
 	}
 }

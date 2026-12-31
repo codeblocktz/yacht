@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -23,7 +24,10 @@ func testOrchestrator(t *testing.T) (*Orchestrator, *fake.Clientset) {
 	t.Helper()
 	client := fake.NewClientset()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewWithClient(client, log), client
+	o := NewWithClient(client, log)
+	// Nothing here has a route to wait for.
+	o.pause = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	return o, client
 }
 
 func testSpec() orchestrator.AppSpec {

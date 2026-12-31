@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -35,6 +36,10 @@ func convergenceMatches(status orchestrator.AppStatus, releaseID uuid.UUID, vers
 	return status.ReleaseID == releaseID.String() && status.ConfigVersion == version
 }
 
+// ofTeam names an app, or a team's bucket, where the log or a guard has to
+// tell it from another team's of the same name.
+func ofTeam(name, ownerID string) string { return name + " of team " + ownerID }
+
 // ReconcileApps performs one deterministic convergence pass. It is exported
 // so tests and repair tooling can run one pass without starting a background
 // clock.
@@ -47,7 +52,9 @@ func (s *Service) ReconcileApps(ctx context.Context) error {
 		return fmt.Errorf("app: list apps for reconciliation: %w", err)
 	}
 	for _, row := range rows {
-		if err := s.reconcileApp(ctx, toApp(row)); err != nil {
+		if err := s.guard.Each(ctx, "app reconciler", ofTeam(row.Name, row.OwnerID), func() error {
+			return s.reconcileApp(ctx, toApp(row))
+		}); err != nil && !errors.Is(err, guard.ErrHeldBack) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -177,6 +184,7 @@ func (s *Service) RunAppReconciler(ctx context.Context) {
 	tick := time.NewTicker(AppReconcileInterval)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, AppReconcileInterval)
 		if err := s.ReconcileApps(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Warn("app reconciliation paused", slog.String("error", err.Error()))
 		}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/codeblocktz/yacht/internal/guard"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 	"github.com/codeblocktz/yacht/internal/store/dbgen"
 )
@@ -174,9 +175,13 @@ func (s *Service) SyncPrivateNetworks(ctx context.Context) error {
 		if st.written[n.Namespace] == fp {
 			continue
 		}
-		switch err := pn.SyncPrivateNetwork(ctx, n); {
+		err := s.guard.Each(ctx, "private networks", n.Namespace, func() error {
+			return pn.SyncPrivateNetwork(ctx, n)
+		})
+		switch {
 		case err == nil:
 			st.written[n.Namespace] = fp
+		case errors.Is(err, guard.ErrHeldBack):
 		case errors.Is(err, orchestrator.ErrNotFound):
 			// Not deployed yet: there is nothing to give names to, and the
 			// pass after its first deploy will.
@@ -205,6 +210,7 @@ func (s *Service) RunPrivateNetworks(ctx context.Context) {
 	tick := time.NewTicker(PrivateNetworkInterval)
 	defer tick.Stop()
 	for {
+		guard.Alive(ctx, PrivateNetworkInterval)
 		if err := s.SyncPrivateNetworks(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			s.log.Warn("private networks paused", slog.String("error", err.Error()))
 		}
