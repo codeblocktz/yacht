@@ -109,7 +109,7 @@ templ projectLogResults(d ProjectLogsData) {
 		if d.Live && !d.Stored {
 			hx-get={ d.linesHref() }
 			hx-trigger="every 5s"
-			hx-swap="outerHTML"
+			hx-swap="morph:outerHTML"
 		}
 	>
 		if d.Error != "" {

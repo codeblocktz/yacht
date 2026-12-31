@@ -9,8 +9,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
 	networkingv1ac "k8s.io/client-go/applyconfigurations/networking/v1"
 
@@ -20,6 +22,44 @@ import (
 // isolationPolicy is the NetworkPolicy the engine writes in each namespace it
 // manages. One per namespace, so changing the mode rewrites it in place.
 const isolationPolicy = "yacht-isolation"
+
+// netpolWaitContainer pauses a freshly started short-lived Job pod briefly
+// when network isolation is active, giving K3s's kube-router time to sync the
+// pod's IP into peer pods' allowed-source ipsets before the main container
+// opens its first TCP connection. Because the pod IP persists from init
+// containers into the main container, migrations and scheduled jobs then
+// connect cleanly on their first attempt.
+const (
+	netpolWaitContainer = "wait-network"
+	netpolWaitImage     = "busybox:1.37"
+	netpolWaitSeconds   = "4"
+	netpolWaitUID       = int64(65534)
+)
+
+func (o *Orchestrator) netpolWaitInit() []*corev1ac.ContainerApplyConfiguration {
+	if o.Isolation().Mode == orchestrator.IsolationOff {
+		return nil
+	}
+	return []*corev1ac.ContainerApplyConfiguration{
+		corev1ac.Container().
+			WithName(netpolWaitContainer).
+			WithImage(netpolWaitImage).
+			WithImagePullPolicy(corev1.PullIfNotPresent).
+			WithCommand("sleep", netpolWaitSeconds).
+			WithSecurityContext(restrictedContainerSecurityContext(false).
+				WithRunAsUser(netpolWaitUID).
+				WithRunAsGroup(netpolWaitUID)).
+			WithResources(corev1ac.ResourceRequirements().
+				WithRequests(corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("10m"),
+					corev1.ResourceMemory: resource.MustParse("16Mi"),
+				}).
+				WithLimits(corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("100m"),
+					corev1.ResourceMemory: resource.MustParse("32Mi"),
+				})),
+	}
+}
 
 // nameLabel is the label Kubernetes gives every namespace with its own name.
 const nameLabel = "kubernetes.io/metadata.name"

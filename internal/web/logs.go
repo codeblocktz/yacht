@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"iter"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/a-h/templ"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
@@ -140,11 +142,12 @@ func (s *Server) deployLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rawView := r.URL.Query().Get("view")
 	d := DeployLogsData{
 		App:      name,
 		DeployID: id.String(),
 		Pane:     r.URL.Query().Get("pane") == "1",
-		View:     logView(r.URL.Query().Get("view")),
+		View:     logView(rawView),
 		Previous: r.URL.Query().Get("previous") == "1",
 		Find:     strings.TrimSpace(r.URL.Query().Get("q")),
 		Method:   strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("method"))),
@@ -175,7 +178,7 @@ func (s *Server) deployLogs(w http.ResponseWriter, r *http.Request) {
 			}
 			d.pageHTTP(r, name, id)
 		}
-		s.renderPanel(ctx, w, d)
+		s.renderPanel(w, r, d)
 		return
 	}
 
@@ -194,12 +197,21 @@ func (s *Server) deployLogs(w http.ResponseWriter, r *http.Request) {
 		// The run shown, which for a crashed container is its previous one
 		// even when this run was asked for: this one has printed nothing.
 		d.Previous = dl.Logs.Previous
+		// While an image is still building (or failed before an image was
+		// produced), there is no container output yet; default an unspecified
+		// view straight to the build log instead of an empty deploy log.
+		if rawView == "" && !d.Pane && imageIsPending(dl.Deployment.Image) {
+			d.View = viewBuild
+			d.Build, d.HasBuild = s.buildFor(ctx, owner.ID, id)
+			s.renderPanel(w, r, d)
+			return
+		}
 	}
 	// The container log is searched in place rather than paged: it is already
 	// capped at what the API returns, and a page control over it would break
 	// the one thing a log is for, which is reading downwards.
 	d.Deploy.Logs.Lines = filterLines(d.Deploy.Logs.Lines, d.Find)
-	s.renderPanel(ctx, w, d)
+	s.renderPanel(w, r, d)
 }
 
 // buildFor reads the build behind a deployment.
@@ -230,7 +242,8 @@ func logView(v string) string {
 	}
 }
 
-func (s *Server) renderPanel(ctx context.Context, w http.ResponseWriter, d DeployLogsData) {
+func (s *Server) renderPanel(w http.ResponseWriter, r *http.Request, d DeployLogsData) {
+	ctx := r.Context()
 	// pane=1 asks for one pane rather than the whole sheet. The build pane
 	// polls itself while a build runs, and swapping the sheet on every tick
 	// would replace the tab strip and the search box above it — including the
@@ -241,9 +254,32 @@ func (s *Server) renderPanel(ctx context.Context, w http.ResponseWriter, d Deplo
 		}
 		return
 	}
-	if err := DeployLogPanel(d).Render(ctx, w); err != nil {
-		s.log.Error("render deployment logs", slog.String("error", err.Error()))
+	// Inside the slide-over sheet (HTMX), return the bare fragment. A direct
+	// browser navigation wraps the same panel in the full dashboard layout so
+	// nobody ever lands on unstyled raw HTML.
+	if r.Header.Get("HX-Request") == "true" {
+		if err := DeployLogPanel(d).Render(ctx, w); err != nil {
+			s.log.Error("render deployment logs", slog.String("error", err.Error()))
+		}
+		return
 	}
+	page := templ.ComponentFunc(func(ctx context.Context, out io.Writer) error {
+		appName := html.EscapeString(d.App)
+		appHref := "/apps/" + url.PathEscape(d.App)
+		if _, err := io.WriteString(out,
+			`<div class="page-head"><a class="mb-3 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground" href="`+appHref+`">&larr; `+appName+`</a>`+
+				`<div class="page-head-row"><h1 class="page-title">`+appName+`</h1>`+
+				`<div class="page-actions"><a class="btn" href="`+appHref+`">Open service</a></div></div></div>`+
+				`<div class="panel overflow-hidden" id="deploy-log-panel">`); err != nil {
+			return err
+		}
+		if err := DeployLogPanel(d).Render(ctx, out); err != nil {
+			return err
+		}
+		_, err := io.WriteString(out, `</div>`)
+		return err
+	})
+	s.renderWithCrumb(w, r, page, d.App+" logs")
 }
 
 // logsFragmentHref keeps the poll on the same view the controls chose.

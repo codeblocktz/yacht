@@ -308,7 +308,7 @@ func TestTheDomainFragmentCarriesItsOwnTrigger(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, `hx-swap="outerHTML"`) {
+	if !strings.Contains(body, `hx-swap="morph:outerHTML"`) {
 		t.Error("the fragment does not replace the element that polls")
 	}
 	if !strings.Contains(body, "shop.example.com") {

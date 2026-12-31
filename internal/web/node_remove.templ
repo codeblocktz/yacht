@@ -73,7 +73,7 @@ templ NodeDetail(d NodeDetailData) {
 	<div
 		hx-get={ "/cluster/nodes/" + d.Node.Name + "/status" }
 		hx-trigger="load, every 4s"
-		hx-swap="innerHTML"
+		hx-swap="morph:innerHTML"
 	>
 		@NodeDetailBody(d)
 	</div>

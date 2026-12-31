@@ -63,9 +63,12 @@ ON CONFLICT (app_id) DO UPDATE
 SET daily = EXCLUDED.daily, updated_at = now();
 
 -- name: ListDueDatabaseBackups :many
--- Every database whose daily backup is on and has not been taken, or tried,
--- in the last day — less a few minutes, so a schedule that ran at 03:00:05
--- yesterday still runs at about 03:00 today rather than drifting later.
+-- Every database whose daily backup is on and has not succeeded in the last
+-- day — less a few minutes, so a schedule that ran at 03:00:05 yesterday still
+-- runs at about 03:00 today rather than drifting later. A failed scheduled run
+-- retries after a one-hour cooldown, up to three failed attempts per day, so a
+-- transient failure recovers the same day while a broken database does not
+-- loop forever.
 SELECT a.owner_id, a.name
 FROM database_backup_schedules s
 JOIN apps a ON a.id = s.app_id
@@ -75,8 +78,19 @@ WHERE s.daily
       WHERE b.app_id = s.app_id
         AND (b.status = 'running'
              OR (b.kind = 'backup' AND b.trigger = 'scheduled'
-                 AND b.started_at > now() - interval '23 hours 50 minutes'))
+                 AND b.status = 'succeeded'
+                 AND b.started_at > now() - interval '23 hours 50 minutes')
+             OR (b.kind = 'backup' AND b.trigger = 'scheduled'
+                 AND b.status = 'failed'
+                 AND b.started_at > now() - interval '1 hour'))
   )
+  AND (
+      SELECT count(*) FROM database_backups b
+      WHERE b.app_id = s.app_id
+        AND b.kind = 'backup' AND b.trigger = 'scheduled'
+        AND b.status = 'failed'
+        AND b.started_at > now() - interval '23 hours 50 minutes'
+  ) < 3
 ORDER BY a.owner_id, a.name;
 
 -- name: ListExpiredScheduledBackups :many

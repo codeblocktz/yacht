@@ -27,18 +27,16 @@
   var SHEET_ID = "canvas-sheet";
   var SKELETON_ID = "canvas-sheet-skeleton";
   var PANEL_PATH = /^\/apps\/[^/]+$/;
-  // The tabs that are swapped in place. Metrics and Console are not: their
-  // scripts start on page load (charts, and a terminal with a socket open),
-  // so those tabs, and any tab clicked while one of them is showing, are
-  // still page loads.
-  var TAB_PATH = /^\/apps\/[^/]+\/(variables|settings|domains|storage|database|backups)$/;
-  var SCRIPTED_TAB = /^\/apps\/[^/]+\/(metrics|console)$/;
+  // The tabs, all swapped in place. Metrics fetches its charts by htmx, which
+  // draws them as they settle. Console brings scripts of its own: assets()
+  // runs them, and console.js opens and ends its shells by the events
+  // announced below.
+  var TAB_PATH = /^\/apps\/[^/]+\/(variables|metrics|console|settings|domains|storage|database|backups)$/;
   // An answer quicker than this replaces what is there without an outline in
-  // between, which would only be a flash.
-  var SLOW_MS = 150;
+  // between, which would only be a flash. Long enough for a server a continent
+  // away: at 150 the outline flashed up on nearly every click from there.
+  var SLOW_MS = 400;
 
-  // Whether the sheet holds a tab whose scripts a swap would strand.
-  var scripted = SCRIPTED_TAB.test(location.pathname);
   // Where closing the panel goes: the canvas this page was loaded at, or the
   // project's canvas in the environment it shows.
   var atPanel = /^\/apps\//.test(location.pathname);
@@ -71,7 +69,7 @@
     var card = event.target.closest && event.target.closest("a.canvas-card");
     if (!card || !canvas.contains(card)) return;
     var url = new URL(card.href, location.href);
-    if (scripted || url.origin !== location.origin || !PANEL_PATH.test(url.pathname) || url.search || url.hash) {
+    if (url.origin !== location.origin || !PANEL_PATH.test(url.pathname) || url.search || url.hash) {
       keepView();
       return;
     }
@@ -88,7 +86,7 @@
     var sheet = document.getElementById(SHEET_ID);
     if (!tab || !sheet || !sheet.contains(tab) || !tab.closest(".canvas-sheet-tabs")) return;
     var url = new URL(tab.href, location.href);
-    if (scripted || url.origin !== location.origin || !swappable(url.pathname) || url.search || url.hash) {
+    if (url.origin !== location.origin || !swappable(url.pathname) || url.search || url.hash) {
       keepView();
       return;
     }
@@ -113,7 +111,7 @@
     if (!state.panel) {
       hide();
       if (state.title) document.title = state.title;
-    } else if (swappable(state.panel) && !scripted) {
+    } else if (swappable(state.panel)) {
       show(state.panel, false, panelOf(state.panel) === panelOf(openPath() || "") ? "tab" : "card");
     } else {
       location.reload();
@@ -206,6 +204,9 @@
       if (!open) {
         outline(dialog, "panel");
         tui.open(sheet);
+        // showModal puts focus on the first link, ringed as though it had
+        // been tabbed to. The panel is what opened, so the panel takes it.
+        focusPanel(dialog);
       } else {
         markTab(dialog, tab);
         slow = window.setTimeout(function () {
@@ -236,6 +237,7 @@
           // templUI's dialog script, seeing it arrive, opens it as it does
           // one rendered open on page load.
           var sheet = document.adoptNode(next);
+          var ready = assets(sheet);
           if (current) {
             current.replaceWith(sheet);
           } else {
@@ -243,8 +245,8 @@
             anchor.after(sheet);
           }
           if (window.htmx) window.htmx.process(sheet);
+          ready();
         }
-        scripted = false;
         if (doc.title) document.title = doc.title;
         // Reopening a panel closed at its own address is not a new place.
         if (push && location.pathname !== path) window.history.pushState(stateFor(path, document.title), "", path);
@@ -260,6 +262,7 @@
   function swap(into, from) {
     var keep = focusKey(into);
     var label = from.getAttribute("aria-labelledby");
+    var ready = assets(from);
     into.replaceChildren.apply(into, Array.prototype.slice.call(from.childNodes).map(function (n) {
       return document.adoptNode(n);
     }));
@@ -268,6 +271,44 @@
     into.removeAttribute("aria-busy");
     if (window.htmx) window.htmx.process(into);
     refocus(into, keep);
+    ready();
+  }
+
+  // assets runs the scripts a panel brings with it. A script that arrives by
+  // DOMParser never runs, so each file is asked for once, in order, from the
+  // head; a stylesheet goes there too, or it would leave with the tab. What
+  // it returns is called once the panel is in the page: it announces the
+  // panel now, for what has already loaded, and again when the files have.
+  function assets(root) {
+    var waits = [];
+    root.querySelectorAll('script[src], link[rel="stylesheet"]').forEach(function (el) {
+      var script = el.tagName === "SCRIPT";
+      var at = script ? "src" : "href";
+      var url = el.getAttribute(at);
+      el.remove();
+      var have = Array.prototype.some.call(document.querySelectorAll(script ? "script[src]" : "link[href]"), function (x) {
+        return x.getAttribute(at) === url;
+      });
+      if (have) return;
+      var load = document.createElement(script ? "script" : "link");
+      if (script) load.async = false; // in the order the page has them
+      else load.rel = "stylesheet";
+      waits.push(new Promise(function (done) {
+        load.onload = load.onerror = done;
+      }));
+      load.setAttribute(at, url);
+      document.head.appendChild(load);
+    });
+    return function () {
+      announce("yacht:panel");
+      if (waits.length) Promise.all(waits).then(function () { announce("yacht:panel"); });
+    };
+  }
+
+  // What is in the sheet changed, or the sheet closed: for a tab's script
+  // that keeps something open, as the console does.
+  function announce(name) {
+    document.dispatchEvent(new CustomEvent(name));
   }
 
   // What had focus in the sheet, to find again in what replaces it: the tab
@@ -278,15 +319,18 @@
     return el.getAttribute("href") || "";
   }
 
+  function focusPanel(dialog) {
+    dialog.setAttribute("tabindex", "-1");
+    dialog.focus({ preventScroll: true });
+  }
+
   // Focus stays in the sheet when what held it is replaced: on the same link
-  // if there is one, otherwise where showModal would put it.
+  // if there is one, otherwise on the panel.
   function refocus(dialog, key) {
     if (key === undefined) return;
     var el = key ? dialog.querySelector('a[href="' + key.replace(/["\\]/g, "\\$&") + '"]') : null;
-    el = el || dialog.querySelector(
-      'a[href], button:not([disabled]), input:not([type="hidden"]):not([disabled]), select, textarea, [tabindex]:not([tabindex="-1"])'
-    );
-    if (el && el.focus) el.focus({ preventScroll: true });
+    if (!el) return focusPanel(dialog);
+    el.focus({ preventScroll: true });
   }
 
   // Closed by its button, Esc or a click beside it, the panel is gone from
@@ -301,6 +345,7 @@
       pending = null;
       window.clearTimeout(slow);
       markOpen(null);
+      announce("yacht:panel-closed");
       if (/^\/apps\//.test(location.pathname)) {
         if (canvasTitle) document.title = canvasTitle;
         window.history.pushState(stateFor(canvasHref, document.title), "", canvasHref);

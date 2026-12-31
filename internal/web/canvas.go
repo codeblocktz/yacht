@@ -3,8 +3,6 @@ package web
 import (
 	"sort"
 
-	"github.com/google/uuid"
-
 	"github.com/codeblocktz/yacht/internal/app"
 	"github.com/codeblocktz/yacht/internal/orchestrator"
 )
@@ -303,16 +301,11 @@ func (d CanvasData) Graph() canvasGraph {
 	return g
 }
 
-// cardHref is where a card leads: the app's panel, or, while its first
-// deploy is building or has failed with nothing running, that deploy's logs,
-// which is what anybody looking at "Building" or "Failed" wants next.
+// cardHref is where a card leads: always the app's service panel on the
+// canvas, including while its first deploy is building or has failed, so
+// clicking a card slides the panel open without leaving the canvas and still
+// gives access to logs, variables, and settings.
 func cardHref(a app.App) string {
-	if a.Source.Workload() && !a.StatusKnown && a.LastDeployID != uuid.Nil {
-		switch a.LastDeploy {
-		case app.DeployRunning, "pending", app.DeployFailed:
-			return "/apps/" + a.Name + "/deployments/" + a.LastDeployID.String() + "/logs"
-		}
-	}
 	return "/apps/" + a.Name
 }
 

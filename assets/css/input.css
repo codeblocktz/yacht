@@ -1295,7 +1295,7 @@
   .switcher-item-active { @apply bg-accent text-foreground; }
   /* A project page that is not the canvas: scrolls inside the project's
      chrome, at the width the dashboard's own pages use. */
-  .project-page { @apply min-h-0 flex-1 overflow-y-auto; }
+  .project-page { @apply min-h-0 flex-1 overflow-y-auto; scrollbar-gutter: stable; }
   .project-page-inner { @apply mx-auto w-full max-w-[1100px] px-6 py-8; }
 
   /* ---------------------------------------------------------------- canvas */
@@ -1351,6 +1351,15 @@
      else around. Without the script it simply sits at the top-left, which is
      where the server laid the graph out anyway. */
   .canvas-inner { @apply absolute left-0 top-0 p-6; }
+  /* Held back until canvasPlace has moved it, and its arrows until the routed
+     ones are drawn, which then fade in. */
+  .canvas-placing .canvas-inner { @apply invisible; }
+  .canvas-awaiting .canvas-edges { @apply invisible; }
+  @keyframes canvas-fade-in { from { opacity: 0; } }
+  .canvas-drawn .joint-link, .canvas-controls { animation: canvas-fade-in 0.15s ease-out; }
+  @media (prefers-reduced-motion: reduce) {
+    .canvas-drawn .joint-link, .canvas-controls { animation: none; }
+  }
 
   /* Dragging the background moves the view. The grab cursor is the only thing
      that says so, since the background has nothing in it to hint with. */
@@ -1592,7 +1601,7 @@
     @apply flex shrink-0 items-center gap-2 border-b border-border px-5 py-3;
   }
   .canvas-sheet-tabs { @apply shrink-0 border-b border-border px-5; }
-  .canvas-sheet-body { @apply min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]; }
+  .canvas-sheet-body { @apply min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[12.5px]; scrollbar-gutter: stable; }
 
   /* A log fills the sheet, and scrolls in one place.
 
@@ -1649,6 +1658,9 @@
   [data-tui-sheet-content][data-tui-sheet-side="left"][data-tui-dialog-open="false"] { translate: -2.5rem 0 !important; }
   [data-tui-sheet-content][data-tui-sheet-side="top"][data-tui-dialog-open="false"] { translate: 0 -2.5rem !important; }
   [data-tui-sheet-content][data-tui-sheet-side="bottom"][data-tui-dialog-open="false"] { translate: 0 2.5rem !important; }
+  /* A page that replaces one whose panel was open (settleScript). */
+  :root[data-still] [data-tui-sheet-content],
+  :root[data-still] [data-tui-sheet-content]::backdrop { transition-duration: 0s !important; }
   /* As specific as the slides above, and after them, or they win. */
   @media (prefers-reduced-motion: reduce) {
     [data-tui-sheet-content][data-tui-sheet-side][data-tui-dialog-open="false"] { translate: 0 0 !important; }
@@ -2239,12 +2251,17 @@
      which for a create is seconds. Without this the only feedback is the
      browser's own tab spinner, and a button that still looks pressable invites
      the second click that submits the form twice. */
+  /* The spinner goes over the label rather than before it. Beside it, it made
+     the button wider, and pressing one moved every button next to it. The
+     label keeps its room and its name; only its ink goes. */
   .btn[aria-busy="true"] {
-    @apply pointer-events-none opacity-70;
+    @apply pointer-events-none relative opacity-70;
+    -webkit-text-fill-color: transparent;
   }
+  .btn[aria-busy="true"] > * { @apply opacity-0; }
   .btn[aria-busy="true"]::before {
     content: "";
-    @apply size-3.5 shrink-0 rounded-full border-2 border-current border-r-transparent;
+    @apply absolute inset-0 m-auto size-3.5 rounded-full border-2 border-current border-r-transparent;
     animation: yacht-spin 0.6s linear infinite;
   }
 
@@ -2280,7 +2297,9 @@
     @apply pointer-events-auto flex items-start gap-3 rounded-lg border border-border
            border-l-2 bg-popover px-4 py-3 text-[12.5px] shadow-lg;
     animation: yacht-toast-in 0.18s ease-out;
+    transition: opacity 0.15s ease-in;
   }
+  .toast-leaving { opacity: 0; }
   .toast-ok   { @apply border-l-success; }
   .toast-err  { @apply border-l-destructive; }
   .toast-warn { @apply border-l-warning; }
@@ -2290,7 +2309,7 @@
            hover:bg-accent hover:text-foreground;
   }
   @media (prefers-reduced-motion: reduce) {
-    .toast { animation: none; }
+    .toast { animation: none; transition: none; }
   }
 }
 

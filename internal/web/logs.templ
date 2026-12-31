@@ -67,7 +67,7 @@ templ AppLogs(d LogsData) {
 	<div
 		hx-get={ logsFragmentHref(d) }
 		hx-trigger="load, every 5s"
-		hx-swap="innerHTML"
+		hx-swap="morph:innerHTML"
 		if !d.Previous {
 			data-log-stream={ logsStreamHref(d) }
 		}
@@ -336,7 +336,7 @@ templ buildLogView(d DeployLogsData) {
 		if d.Build.Running() {
 			hx-get={ buildFragmentHref(d) }
 			hx-trigger="every 2s"
-			hx-swap="outerHTML"
+			hx-swap="morph:outerHTML"
 		}
 		class="flex min-h-0 flex-1 flex-col"
 		aria-busy={ boolAttr(d.Build.Running()) }

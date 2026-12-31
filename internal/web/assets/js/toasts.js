@@ -5,8 +5,8 @@
 //
 // First, announcement. A live region reports what changes inside it, and content
 // present in the initial HTML never changed — so a server-rendered toast is
-// silent to a screen reader. Re-inserting it after load is the change the region
-// needs to see.
+// silent to a screen reader. Copying its words into the empty region beside it
+// is the change the region needs to see; the toast itself is not touched.
 //
 // Second, dismissal. Without this script the toast simply stays, which is a
 // worse default than disappearing only for the messages that can afford to.
@@ -20,23 +20,26 @@
 	// happen is exactly that — it waits to be dismissed deliberately.
 	var DISMISS_MS = 6000;
 
-	function announce(host, toast) {
-		// Removed and re-added on the next frame. Doing both synchronously is a
-		// change the browser may never paint separately, and a region that never
-		// saw two states has nothing to announce.
-		var assertive = toast.hasAttribute("data-toast-assertive");
-		toast.remove();
+	function announce(toast) {
+		var live = document.querySelector("[data-toast-live]");
+		var body = toast.querySelector(".toast-body");
+		if (!live || !body) return;
+		// Failures interrupt; everything else waits for a pause in whatever the
+		// person is doing. Set a frame before the words land, so the region is
+		// already in the right mode, and has been seen empty.
+		live.setAttribute("aria-live", toast.hasAttribute("data-toast-assertive") ? "assertive" : "polite");
 		window.requestAnimationFrame(function () {
-			// Failures interrupt; everything else waits for a pause in whatever
-			// the person is doing. Set before insertion so the region is already
-			// in the right mode when the content lands.
-			host.setAttribute("aria-live", assertive ? "assertive" : "polite");
-			host.appendChild(toast);
+			live.textContent = body.textContent;
 		});
 	}
 
+	// Fades, then goes. The timer rather than transitionend, which never comes
+	// for a page in the background or under reduced motion.
 	function dismiss(toast) {
-		toast.remove();
+		toast.classList.add("toast-leaving");
+		window.setTimeout(function () {
+			toast.remove();
+		}, 160);
 	}
 
 	function init(host) {
@@ -50,7 +53,7 @@
 			});
 		}
 
-		announce(host, toast);
+		announce(toast);
 
 		if (toast.hasAttribute("data-toast-assertive")) return;
 

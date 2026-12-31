@@ -20,6 +20,9 @@
 	// The server's close codes, from console.go.
 	var CLOSE_NO_POD = 4004;
 
+	// The consoles running, to end when their tab goes.
+	var running = [];
+
 	function init(root) {
 		if (root.dataset.consoleReady) return;
 		root.dataset.consoleReady = "true";
@@ -51,6 +54,11 @@
 		term.open(screen);
 		refit();
 
+		// Everything listened for beyond the console's own elements goes when
+		// it does: the panel it is in changes tabs without a page load.
+		var over = new AbortController();
+		var gone = { signal: over.signal };
+
 		var encoder = new TextEncoder();
 		var ws = null;
 		var failures = 0;
@@ -69,6 +77,7 @@
 
 		function connect() {
 			window.clearTimeout(retry);
+			if (over.signal.aborted) return;
 			ended = false;
 			reconnect.hidden = true;
 			say("");
@@ -186,10 +195,11 @@
 		});
 
 		var pending = 0;
-		new ResizeObserver(function () {
+		var sizes = new ResizeObserver(function () {
 			window.cancelAnimationFrame(pending);
 			pending = window.requestAnimationFrame(refit);
-		}).observe(screen);
+		});
+		sizes.observe(screen);
 
 		if (!root.requestFullscreen) {
 			full.hidden = true;
@@ -206,7 +216,7 @@
 					fullLabel.textContent = document.fullscreenElement === root ? "Exit full screen" : "Full screen";
 				}
 				term.focus();
-			});
+			}, gone);
 		}
 
 		reconnect.addEventListener("click", function () {
@@ -221,19 +231,47 @@
 				failures = 0;
 				connect();
 			}
-		});
+		}, gone);
 
-		window.addEventListener("pagehide", function () {
+		function hangUp() {
 			window.clearTimeout(retry);
 			if (ws) ws.close(1000);
+		}
+		window.addEventListener("pagehide", hangUp, gone);
+
+		running.push({
+			root: root,
+			end: function () {
+				over.abort();
+				hangUp();
+				ws = null;
+				sizes.disconnect();
+				window.cancelAnimationFrame(pending);
+				term.dispose();
+			},
 		});
 
 		connect();
 	}
 
 	function start() {
+		stop(function (c) { return !c.root.isConnected; });
 		document.querySelectorAll("[data-console]").forEach(init);
 	}
+
+	// A shell nobody can see is still a shell in the app's container.
+	function stop(which) {
+		running = running.filter(function (c) {
+			if (which && !which(c)) return true;
+			c.end();
+			return false;
+		});
+	}
+
+	// The panel's tabs change, and the panel closes, without the page doing
+	// either (canvas-panel.js).
+	document.addEventListener("yacht:panel", start);
+	document.addEventListener("yacht:panel-closed", function () { stop(); });
 
 	if (document.readyState === "loading") {
 		document.addEventListener("DOMContentLoaded", start);

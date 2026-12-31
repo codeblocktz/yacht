@@ -250,8 +250,19 @@ WHERE s.daily
       WHERE b.app_id = s.app_id
         AND (b.status = 'running'
              OR (b.kind = 'backup' AND b.trigger = 'scheduled'
-                 AND b.started_at > now() - interval '23 hours 50 minutes'))
+                 AND b.status = 'succeeded'
+                 AND b.started_at > now() - interval '23 hours 50 minutes')
+             OR (b.kind = 'backup' AND b.trigger = 'scheduled'
+                 AND b.status = 'failed'
+                 AND b.started_at > now() - interval '1 hour'))
   )
+  AND (
+      SELECT count(*) FROM database_backups b
+      WHERE b.app_id = s.app_id
+        AND b.kind = 'backup' AND b.trigger = 'scheduled'
+        AND b.status = 'failed'
+        AND b.started_at > now() - interval '23 hours 50 minutes'
+  ) < 3
 ORDER BY a.owner_id, a.name
 `
 

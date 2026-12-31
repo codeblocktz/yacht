@@ -62,7 +62,7 @@ func TestACardOpensItsPanelWithoutLeavingTheCanvas(t *testing.T) {
 		Sheet *dialogNode `json:"sheet"`
 	}
 	panels := map[string]panel{}
-	for _, path := range []string{"/apps/web", "/apps/api", "/apps/api/variables"} {
+	for _, path := range []string{"/apps/web", "/apps/api", "/apps/api/variables", "/apps/api/metrics", "/apps/api/settings"} {
 		d, err := html.Parse(strings.NewReader(get(t, h, path).Body.String()))
 		if err != nil {
 			t.Fatal(err)
@@ -105,9 +105,10 @@ func TestACardOpensItsPanelWithoutLeavingTheCanvas(t *testing.T) {
 	type report struct {
 		Error                                  string
 		Followed, TabFollowed, MetricsFollowed bool
-		Fetched, Pushed, Assigned              []string
+		LeftMetricsFollowed                    bool
+		Fetched, Pushed, Assigned, Announced   []string
 		Processed                              int
-		KeepView, MetricsKeepView              *string
+		KeepView                               *string
 		Steps                                  map[string]step
 	}
 	var got map[string]report
@@ -179,7 +180,7 @@ func TestACardOpensItsPanelWithoutLeavingTheCanvas(t *testing.T) {
 	if s := open.Steps["switching"]; !s.Open || s.Skeletons != 0 || str(s.Panel) != "/apps/web" {
 		t.Errorf("switching: before the answer is slow the sheet should keep what it shows (open=%v, skeletons=%d, panel=%s)", s.Open, s.Skeletons, str(s.Panel))
 	}
-	if s := open.Steps["switchSlow"]; !s.Open || s.HeadSkeletons == 0 || !reflect.DeepEqual(s.Delays, []int{150}) {
+	if s := open.Steps["switchSlow"]; !s.Open || s.HeadSkeletons == 0 || !reflect.DeepEqual(s.Delays, []int{400}) {
 		t.Errorf("switchSlow: a slow answer should put the panel in outline in the open sheet (open=%v, header skeletons=%d, timers %v)", s.Open, s.HeadSkeletons, s.Delays)
 	}
 	if s := open.Steps["switched"]; !s.SameDialog || !s.Open || str(s.Panel) != "/apps/api" || s.Skeletons != 0 {
@@ -201,8 +202,19 @@ func TestACardOpensItsPanelWithoutLeavingTheCanvas(t *testing.T) {
 	} else if str(s.FocusOnTab) != "/apps/api/variables" {
 		t.Errorf("tabbed: focus is on %s, want the tab that was clicked", str(s.FocusOnTab))
 	}
-	if !open.MetricsFollowed || str(open.MetricsKeepView) != "1" {
-		t.Errorf("Metrics: followed=%v, keepView=%s; its scripts start on page load, so it should load the page and keep the view", open.MetricsFollowed, str(open.MetricsKeepView))
+	// Metrics, and a tab clicked while it is showing: each was a page load,
+	// which drew the canvas again behind the panel.
+	if open.MetricsFollowed || open.LeftMetricsFollowed {
+		t.Errorf("a new page was loaded: opening Metrics %v, leaving it %v", open.MetricsFollowed, open.LeftMetricsFollowed)
+	}
+	for step, path := range map[string]string{"metrics": "/apps/api/metrics", "leftMetrics": "/apps/api/settings"} {
+		if s := open.Steps[step]; !s.SameDialog || !s.Open || s.Path != path || str(s.ActiveTab) != path || s.CanvasTouched != 0 {
+			t.Errorf("%s: same dialog=%v, open=%v, address=%s, tab=%s, canvas changed %d times", step, s.SameDialog, s.Open, s.Path, str(s.ActiveTab), s.CanvasTouched)
+		}
+	}
+	// console.js opens and ends its shells by these.
+	if n := len(open.Announced); n < 2 || open.Announced[0] != "yacht:panel" || open.Announced[n-1] != "yacht:panel-closed" {
+		t.Errorf("announced %v, want yacht:panel for each panel and yacht:panel-closed at the end", open.Announced)
 	}
 
 	// Close: the exit, then closed.

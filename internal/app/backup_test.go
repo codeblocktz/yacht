@@ -5,6 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -105,7 +109,7 @@ func TestABackupWithoutABucketGoesToAVolumeBesideTheDatabase(t *testing.T) {
 		t.Errorf("image %q is not the database's pinned image", job.Steps[0].Image)
 	}
 	script := strings.Join(job.Steps[0].Command, " ")
-	if !strings.Contains(script, "pg_dump --format=custom") || !strings.Contains(script, "mv ") {
+	if !strings.Contains(script, "pg_isready") || !strings.Contains(script, "pg_dump --format=custom") || !strings.Contains(script, "mv ") {
 		t.Errorf("dump script = %q", script)
 	}
 	if job.Volume == nil || job.Volume.Name != "backups" || job.Volume.SizeBytes != 1<<30 {
@@ -147,8 +151,9 @@ func TestABackupWithoutABucketGoesToAVolumeBesideTheDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	restore := orch.only(t, "-restore-")
-	if restore.Env["IN"] != got.ObjectKey || !strings.Contains(strings.Join(restore.Steps[0].Command, " "),
-		"pg_restore --clean --if-exists") {
+	restoreScript := strings.Join(restore.Steps[0].Command, " ")
+	if restore.Env["IN"] != got.ObjectKey || !strings.Contains(restoreScript, "pg_isready") ||
+		!strings.Contains(restoreScript, "pg_restore --clean --if-exists") {
 		t.Errorf("restore = %+v", restore)
 	}
 	if err := s.DeleteBackup(ctx, id, "pg", got.ID); !errors.Is(err, ErrBackupRunning) {
@@ -201,6 +206,12 @@ func TestABackupToABucketUploadsThroughASignedURL(t *testing.T) {
 		job.Steps[1].Image != "curl:test" || job.ScratchPath == "" || job.Volume != nil {
 		t.Fatalf("job = %+v", job)
 	}
+	if s := strings.Join(job.Steps[0].Command, " "); !strings.Contains(s, "pg_isready") || !strings.Contains(s, "pg_dump --format=custom") {
+		t.Errorf("s3 dump script = %q", s)
+	}
+	if s := strings.Join(job.Steps[1].Command, " "); !strings.Contains(s, "--retry-all-errors") {
+		t.Errorf("s3 upload script = %q", s)
+	}
 	put := job.SecretEnv["UPLOAD_URL"]
 	if !strings.Contains(put, "/backups/databases/") || !strings.Contains(put, "X-Amz-Signature=") {
 		t.Errorf("upload URL = %q", put)
@@ -237,6 +248,12 @@ func TestABackupToABucketUploadsThroughASignedURL(t *testing.T) {
 	restore := orch.only(t, "-restore-")
 	if restore.Steps[0].Name != "download" || !strings.Contains(restore.SecretEnv["DOWNLOAD_URL"], b.ObjectKey[len("databases/"):]) {
 		t.Errorf("restore = %+v", restore)
+	}
+	if s := strings.Join(restore.Steps[0].Command, " "); !strings.Contains(s, "--retry-all-errors") {
+		t.Errorf("s3 download script = %q", s)
+	}
+	if s := strings.Join(restore.Steps[1].Command, " "); !strings.Contains(s, "pg_isready") || !strings.Contains(s, "pg_restore --clean --if-exists") {
+		t.Errorf("s3 restore script = %q", s)
 	}
 	orch.finish(restore.Name, orchestrator.JobState{})
 	_, _ = s.Backups(ctx, id, "pg")
@@ -331,5 +348,138 @@ func TestEnginesWithoutARecipeSayBackupsAreNotBuilt(t *testing.T) {
 	}
 	if err := s.SetBackupSchedule(ctx, id, "cache", true); !errors.Is(err, ErrBackupsUnsupported) {
 		t.Errorf("a schedule for what cannot be backed up: %v", err)
+	}
+}
+
+func TestPostgresBackupWaitScriptRetriesThenFallsThrough(t *testing.T) {
+	recipe := backupRecipes[SourcePostgres]
+	cmdArgs := shell(withWait(recipe.wait, recipe.dump))
+
+	run := func(t *testing.T, succeedOn int, dumpScript string) (string, error, int) {
+		t.Helper()
+		dir := t.TempDir()
+		state := filepath.Join(dir, "attempts")
+		writeBin := func(name, body string) {
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeBin("sleep", "exit 0")
+		writeBin("pg_isready", `n=$(cat "$STATE" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$STATE"; [ "$SUCC_ON" -gt 0 ] && [ "$n" -ge "$SUCC_ON" ]`)
+		writeBin("pg_dump", dumpScript)
+
+		cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+		cmd.Env = append(os.Environ(),
+			"PATH="+dir+":"+os.Getenv("PATH"),
+			"STATE="+state,
+			"OUT="+filepath.Join(dir, "dump"),
+			"SUCC_ON="+strconv.Itoa(succeedOn),
+		)
+		out, err := cmd.CombinedOutput()
+		raw, _ := os.ReadFile(state)
+		attempts, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		return string(out), err, attempts
+	}
+
+	t.Run("recovers after transient refusals", func(t *testing.T) {
+		out, err, attempts := run(t, 3, `echo "dumped:$OUT"`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v\nout=%s", err, out)
+		}
+		if attempts != 3 || !strings.Contains(out, "dumped:") {
+			t.Errorf("attempts=%d out=%q, want 3 attempts and dump output", attempts, out)
+		}
+	})
+
+	t.Run("surfaces pg_dump error when database never becomes ready", func(t *testing.T) {
+		out, err, attempts := run(t, 0, `echo "pg_dump: error: connection refused" >&2; exit 1`)
+		if err == nil {
+			t.Fatalf("expected failure, got nil (out=%q)", out)
+		}
+		if attempts != 20 || !strings.Contains(out, "pg_dump: error: connection refused") {
+			t.Errorf("attempts=%d out=%q, want 20 attempts and pg_dump stderr", attempts, out)
+		}
+	})
+}
+
+func TestAFailedScheduledBackupRetriesAfterCooldownAndAlerts(t *testing.T) {
+	var alerts []BackupFailure
+	s, orch, id := backupService(t, func(o *Options) {
+		o.OnBackupFailed = func(_ context.Context, f BackupFailure) {
+			alerts = append(alerts, f)
+		}
+	})
+	ctx := context.Background()
+	if _, err := createAndDeploy(t, s, ctx, id, CreateInput{Source: SourcePostgres, Name: "pg"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBackupSchedule(ctx, id, "pg", true); err != nil {
+		t.Fatal(err)
+	}
+
+	failRunning := func(reason string) {
+		t.Helper()
+		for name := range orch.jobs {
+			if st := orch.states[name]; st.Found && !st.Done {
+				orch.finish(name, orchestrator.JobState{Failed: true, Reason: reason})
+			}
+		}
+		s.settleBackups(ctx, [16]byte{})
+	}
+
+	// Three failed attempts separated by the 1-hour cooldown, each alerting once.
+	for attempt := 1; attempt <= 3; attempt++ {
+		s.startDueBackups(ctx)
+		over, _ := s.Backups(ctx, id, "pg")
+		if !over.Running {
+			t.Fatalf("attempt %d: expected scheduled backup to start", attempt)
+		}
+		failRunning("the dump step exited 1: transient failure")
+		if len(alerts) != attempt {
+			t.Fatalf("attempt %d: got %d alerts, want %d", attempt, len(alerts), attempt)
+		}
+		if alerts[attempt-1].AppName != "pg" || alerts[attempt-1].OwnerID != id ||
+			!strings.Contains(alerts[attempt-1].Reason, "transient failure") {
+			t.Errorf("alert[%d] = %+v", attempt-1, alerts[attempt-1])
+		}
+
+		// Immediately after failing, the 1-hour cooldown holds back the retry.
+		s.startDueBackups(ctx)
+		if over, _ := s.Backups(ctx, id, "pg"); over.Running {
+			t.Fatalf("attempt %d: retried before cooldown elapsed", attempt)
+		}
+
+		// Advance past the 1-hour cooldown.
+		if _, err := s.pool.Exec(ctx,
+			`UPDATE database_backups SET started_at = started_at - interval '61 minutes'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// After 3 failures in the last day, no 4th attempt starts even past the cooldown.
+	s.startDueBackups(ctx)
+	if over, _ := s.Backups(ctx, id, "pg"); over.Running {
+		t.Fatal("started a 4th scheduled backup after hitting the 3-failure daily cap")
+	}
+
+	// The next day, the schedule tries again and succeeds.
+	if _, err := s.pool.Exec(ctx,
+		`UPDATE database_backups SET started_at = started_at - interval '1 day'`); err != nil {
+		t.Fatal(err)
+	}
+	s.startDueBackups(ctx)
+	over, _ := s.Backups(ctx, id, "pg")
+	if !over.Running {
+		t.Fatal("next day: expected scheduled backup to start")
+	}
+	for name := range orch.jobs {
+		if st := orch.states[name]; st.Found && !st.Done {
+			orch.finish(name, orchestrator.JobState{Message: "4096"})
+		}
+	}
+	s.settleBackups(ctx, [16]byte{})
+	if len(alerts) != 3 {
+		t.Errorf("a succeeded backup sent an alert: got %d alerts, want 3", len(alerts))
 	}
 }

@@ -100,6 +100,16 @@ type Backup struct {
 	FinishedAt *time.Time
 }
 
+// BackupFailure describes a scheduled database backup that did not succeed,
+// handed to Options.OnBackupFailed so the platform can alert operators.
+type BackupFailure struct {
+	AppName   string
+	OwnerID   string
+	Trigger   string
+	Reason    string
+	StartedAt time.Time
+}
+
 // BackupOverview is what the Backups tab shows.
 type BackupOverview struct {
 	// Supported is false, with Because saying why, for a database the engine
@@ -123,7 +133,11 @@ type BackupOverview struct {
 // than spliced in: $OUT and $IN are paths, and the connection is the
 // engine's usual variables.
 type backupRecipe struct {
-	ext     string
+	ext string
+	// wait runs before dump and restore so a freshly started Job pod waits for
+	// the cluster's NetworkPolicy controller (e.g. K3s's kube-router) to sync
+	// the pod's IP into allowed ipsets before opening the first TCP connection.
+	wait    string
 	dump    string
 	restore string
 	env     func(a App, c DatabaseCredentials) map[string]string
@@ -135,6 +149,10 @@ type backupRecipe struct {
 var backupRecipes = map[Source]backupRecipe{
 	SourcePostgres: {
 		ext: "pgdump",
+		// Wait briefly for the database to be reachable before running pg_dump
+		// or pg_restore, falling through so a genuine failure still reports
+		// pg_dump/pg_restore's own error.
+		wait: `i=0; until pg_isready -q -t 2; do i=$((i+1)); if [ "$i" -ge 20 ]; then break; fi; sleep 1; done`,
 		// The custom format, so a restore can drop and recreate each object
 		// itself and in one transaction. Without owners: the role a dump was
 		// taken as is not always the one it is restored as.
@@ -281,15 +299,15 @@ func (s *Service) startBackup(ctx context.Context, a App, trigger, actor string,
 		b.ObjectKey = s.opts.BackupS3.Key(a.Namespace + "/" + a.Name + "/" + file)
 		put, err := s.opts.BackupS3.Presign("PUT", b.ObjectKey, backupURLLifetime, time.Now())
 		if err != nil {
-			return s.failBackup(ctx, b, err)
+			return s.failBackup(ctx, a, b, err)
 		}
 		job.ScratchPath = backupScratch
 		job.SecretEnv = map[string]string{"UPLOAD_URL": put}
 		job.Env["OUT"] = backupScratch + "/dump"
 		job.Steps = []orchestrator.JobStep{
-			{Name: "dump", Image: image, Command: shell(recipe.dump)},
+			{Name: "dump", Image: image, Command: shell(withWait(recipe.wait, recipe.dump))},
 			{Name: "upload", Image: s.backupToolImage(), Command: shell(
-				`curl --fail --silent --show-error --retry 3 --upload-file "$OUT" ` +
+				`curl --fail --silent --show-error --retry 5 --retry-all-errors --upload-file "$OUT" ` +
 					`--output /dev/null --write-out '%{size_upload}' "$UPLOAD_URL" > /dev/termination-log`)},
 		}
 	default:
@@ -299,20 +317,20 @@ func (s *Service) startBackup(ctx context.Context, a App, trigger, actor string,
 		// Written beside the final name and moved into place, so a dump cut
 		// short is never mistaken for a whole one.
 		job.Steps = []orchestrator.JobStep{
-			{Name: "dump", Image: image, Command: shell(
-				`FINAL="$OUT"; OUT="$OUT.partial"; ` + recipe.dump +
-					` && mv "$OUT" "$FINAL" && stat -c %s "$FINAL" > /dev/termination-log`)},
+			{Name: "dump", Image: image, Command: shell(withWait(recipe.wait,
+				`FINAL="$OUT"; OUT="$OUT.partial"; `+recipe.dump+
+					` && mv "$OUT" "$FINAL" && stat -c %s "$FINAL" > /dev/termination-log`))},
 		}
 	}
 
 	if err := s.q.SetDatabaseBackupJob(ctx, dbgen.SetDatabaseBackupJobParams{
 		ID: b.ID, JobName: job.Name, ObjectKey: b.ObjectKey,
 	}); err != nil {
-		return s.failBackup(ctx, b, err)
+		return s.failBackup(ctx, a, b, err)
 	}
 	b.Status = BackupRunning
 	if err := runner.RunJob(ctx, job); err != nil {
-		return s.failBackup(ctx, b, err)
+		return s.failBackup(ctx, a, b, err)
 	}
 	s.log.Info("database backup started",
 		slog.String("app", a.Name), slog.String("owner", a.OwnerID),
@@ -366,7 +384,7 @@ func (s *Service) RestoreBackup(ctx context.Context, ownerID, name string, id uu
 	case BackupInS3:
 		get, err := s.opts.BackupS3.Presign("GET", src.ObjectKey, backupURLLifetime, time.Now())
 		if err != nil {
-			_, err = s.failBackup(ctx, r, err)
+			_, err = s.failBackup(ctx, a, r, err)
 			return err
 		}
 		job.ScratchPath = backupScratch
@@ -374,25 +392,25 @@ func (s *Service) RestoreBackup(ctx context.Context, ownerID, name string, id uu
 		job.Env["IN"] = backupScratch + "/dump"
 		job.Steps = []orchestrator.JobStep{
 			{Name: "download", Image: s.backupToolImage(), Command: shell(
-				`curl --fail --silent --show-error --retry 3 --output "$IN" "$DOWNLOAD_URL"`)},
-			{Name: "restore", Image: image, Command: shell(recipe.restore)},
+				`curl --fail --silent --show-error --retry 5 --retry-all-errors --output "$IN" "$DOWNLOAD_URL"`)},
+			{Name: "restore", Image: image, Command: shell(withWait(recipe.wait, recipe.restore))},
 		}
 	default:
 		job.Volume = s.backupVolumeFor(ctx, a)
 		job.Env["IN"] = src.ObjectKey
 		job.Steps = []orchestrator.JobStep{
-			{Name: "restore", Image: image, Command: shell(recipe.restore)},
+			{Name: "restore", Image: image, Command: shell(withWait(recipe.wait, recipe.restore))},
 		}
 	}
 
 	if err := s.q.SetDatabaseBackupJob(ctx, dbgen.SetDatabaseBackupJobParams{
 		ID: r.ID, JobName: job.Name, ObjectKey: src.ObjectKey,
 	}); err != nil {
-		_, err = s.failBackup(ctx, r, err)
+		_, err = s.failBackup(ctx, a, r, err)
 		return err
 	}
 	if err := runner.RunJob(ctx, job); err != nil {
-		_, err = s.failBackup(ctx, r, err)
+		_, err = s.failBackup(ctx, a, r, err)
 		return err
 	}
 	s.log.Info("database restore started",
@@ -549,13 +567,37 @@ func (s *Service) backupToolImage() string {
 // shell runs a script with sh, failing at the first command that does.
 func shell(script string) []string { return []string{"sh", "-ec", script} }
 
-func (s *Service) failBackup(ctx context.Context, b Backup, cause error) (Backup, error) {
+// withWait prepends a readiness wait before cmd when wait is non-empty.
+func withWait(wait, cmd string) string {
+	if wait == "" {
+		return cmd
+	}
+	return wait + "; " + cmd
+}
+
+func (s *Service) failBackup(ctx context.Context, a App, b Backup, cause error) (Backup, error) {
 	if _, err := s.q.FinishDatabaseBackup(ctx, dbgen.FinishDatabaseBackupParams{
 		ID: b.ID, Status: BackupFailed, Error: cause.Error(),
 	}); err != nil {
 		s.log.Error("record a backup that could not start", slog.String("error", err.Error()))
 	}
+	if b.Kind == BackupKindBackup && b.Trigger == BackupScheduled {
+		s.log.Warn("database backup failed to start",
+			slog.String("app", a.Name), slog.String("owner", a.OwnerID),
+			slog.String("reason", cause.Error()))
+		s.notifyBackupFailed(ctx, BackupFailure{
+			AppName: a.Name, OwnerID: a.OwnerID, Trigger: b.Trigger,
+			Reason: cause.Error(), StartedAt: b.StartedAt,
+		})
+	}
 	return Backup{}, cause
+}
+
+func (s *Service) notifyBackupFailed(ctx context.Context, f BackupFailure) {
+	if s.opts.OnBackupFailed == nil {
+		return
+	}
+	s.opts.OnBackupFailed(ctx, f)
 }
 
 // settleBackups records the outcome of every running job that has finished:
@@ -615,9 +657,21 @@ func (s *Service) settleBackups(ctx context.Context, appID uuid.UUID) {
 				s.log.Warn("clean up a backup job", slog.String("job", row.JobName), slog.String("error", err.Error()))
 			}
 		}
-		s.log.Info("database "+row.Kind+" "+status,
-			slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
-			slog.String("reason", reason))
+		if status == BackupFailed {
+			s.log.Warn("database "+row.Kind+" "+status,
+				slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
+				slog.String("trigger", row.Trigger), slog.String("reason", reason))
+			if row.Kind == BackupKindBackup && row.Trigger == BackupScheduled {
+				s.notifyBackupFailed(ctx, BackupFailure{
+					AppName: row.AppName, OwnerID: row.OwnerID, Trigger: row.Trigger,
+					Reason: reason, StartedAt: row.StartedAt,
+				})
+			}
+		} else {
+			s.log.Info("database "+row.Kind+" "+status,
+				slog.String("app", row.AppName), slog.String("owner", row.OwnerID),
+				slog.String("reason", reason))
+		}
 		if status == BackupSucceeded && row.Kind == BackupKindBackup && row.Trigger == BackupScheduled {
 			s.pruneScheduled(ctx, row.OwnerID, row.AppName)
 		}

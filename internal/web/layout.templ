@@ -43,6 +43,10 @@ templ Layout(s Slots, page templ.Component) {
 			@themeScript()
 			@sidebarScript()
 			<script src={ asset("/assets/js/htmx.min.js") } defer></script>
+			// Morphing, for the parts of a page that are polled, and what keeps
+			// the page still between loads. smooth.js configures the first.
+			<script src={ asset("/assets/js/idiomorph-ext.min.js") } defer></script>
+			<script src={ asset("/assets/js/smooth.js") } defer></script>
 			@sheet.Script()
 			@selectbox.Script()
 			// Sheet already pulls dialog's script in, so asking for it by name
@@ -80,7 +84,7 @@ templ Layout(s Slots, page templ.Component) {
 			<script src={ asset("/assets/js/sidebar.js") } defer></script>
 			<script src={ asset("/assets/js/palette.js") } defer></script>
 		</head>
-		<body class="h-full">
+		<body class="h-full" hx-ext="morph">
 			if s.Bare {
 				// No sidebar, no top bar, no skip link — there is nothing to
 				// skip past. The page is the window.
@@ -106,6 +110,7 @@ templ Layout(s Slots, page templ.Component) {
 				</main>
 				@confirmationDialog()
 				@toastHost(s.Flash)
+	@settleScript()
 			} else if s.Focused {
 				@focusedShell(s, page)
 			} else if s.FullBleed && s.Project != nil {
@@ -153,7 +158,7 @@ templ appShell(s Slots, page templ.Component) {
 					@page
 				</main>
 			} else {
-				<main id="main-content" tabindex="-1" class="min-h-0 flex-1 overflow-y-auto">
+				<main id="main-content" tabindex="-1" class="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
 					<div class="mx-auto w-full max-w-[1500px] px-4 py-6 sm:px-6 xl:px-8 xl:py-8">
 						@page
 					</div>
@@ -167,6 +172,7 @@ templ appShell(s Slots, page templ.Component) {
 	@palette(s.SearchIndex, s.Nav)
 	@confirmationDialog()
 	@toastHost(s.Flash)
+	@settleScript()
 }
 
 // focusedShell is a page with one thing to do: the brand, a way back, and the
@@ -203,21 +209,22 @@ templ focusedShell(s Slots, page templ.Component) {
 	</div>
 	@confirmationDialog()
 	@toastHost(s.Flash)
+	@settleScript()
 }
 
 // toastHost renders the outcome of whatever the last request did.
 //
-// The host element exists even with nothing to say, because it is the live
-// region: a region announced only when it appears is a region added at the same
-// moment as its content, and a screen reader has nothing registered to announce
-// against. Present and empty, it announces what arrives in it.
+// The live region is there even with nothing to say: a region added at the same
+// moment as its content has nothing registered to announce against. Present and
+// empty, it announces what arrives in it.
 //
-// A message rendered here on page load is still not announced — a live region
-// reports changes, and content that was in the initial HTML never changed. That
-// is what toasts.js re-inserts it for. Without JavaScript it stays exactly where
-// it is and stays readable, which is the part that matters.
+// It is apart from the toast somebody sees. A message rendered on page load is
+// not a change, so toasts.js has to make one; it used to do that by taking the
+// toast out and putting it back, which everybody watching saw as a blink. Now
+// it copies the words into the region and leaves the toast where it is.
 templ toastHost(f *Flash) {
-	<div class="toast-host" data-toast-host role="status" aria-live="polite">
+	<div class="sr-only" data-toast-live role="status" aria-live="polite"></div>
+	<div class="toast-host" data-toast-host>
 		if f != nil {
 			<div
 				class={ "toast", f.Class() }
@@ -1036,6 +1043,53 @@ templ sidebarScript() {
 			   phone that correction matters: the markup says expanded, and the
 			   drawer starts shut. */
 			document.addEventListener("DOMContentLoaded", sync);
+		})();
+	</script>
+}
+
+// settleScript puts back what a page load takes away, before the first paint.
+//
+// Every link and every form here is a full page load. The sidebar came back
+// scrolled to its top, and a form saved in a service's panel came back with the
+// panel sliding in again from the edge, scrolled to its own top, over a canvas
+// that had moved: one click, and nothing on the screen where it had been.
+// smooth.js notes all of it as a page goes; this is the other half.
+//
+// Inline, and the last thing in the shell, for the reason themeScript is
+// inline: from a deferred script it would be one more thing seen moving.
+templ settleScript() {
+	<script nonce="">
+		(function() {
+			try {
+				var was = JSON.parse(sessionStorage.getItem("yacht-place") || "null");
+				sessionStorage.removeItem("yacht-place");
+				/* Old enough to be another visit. */
+				if (!was || !(Date.now() - was.at < 15000)) return;
+				function put(selector, top) {
+					var el = document.querySelector(selector);
+					if (el && top) el.scrollTop = top;
+				}
+				put(".sidebar-body", was.sidebar);
+				var sheet = document.querySelector("#canvas-sheet");
+				var dialog = sheet && sheet.querySelector('dialog[data-tui-dialog-initial-open="true"]');
+				if (was.sheet && dialog) {
+					/* A panel was open and one is open: it does not arrive again. */
+					document.documentElement.setAttribute("data-still", "");
+					sheet.setAttribute("data-tui-dialog-open", "true");
+					dialog.setAttribute("data-tui-dialog-open", "true");
+					dialog.showModal();
+				}
+				var nav = performance.getEntriesByType("navigation")[0];
+				var back = was.path === location.pathname + location.search &&
+					(was.posted || (nav && nav.type === "reload"));
+				/* A refusal drawn on the page is what somebody has to read next. */
+				if (!back || location.hash || document.querySelector("#main-content .callout-err, #canvas-sheet .callout-err")) return;
+				put("#main-content", was.main);
+				put(".project-page", was.main);
+				put("#canvas-sheet .canvas-sheet-body", was.panel);
+			} catch (e) {
+				/* The page opens as if it were the first. */
+			}
 		})();
 	</script>
 }

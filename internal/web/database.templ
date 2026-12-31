@@ -553,7 +553,7 @@ templ backupList(name string, b BackupsData) {
 		if b.Running {
 			hx-get={ "/apps/" + name + "/backups/fragment" }
 			hx-trigger="every 3s"
-			hx-swap="outerHTML"
+			hx-swap="morph:outerHTML"
 		}
 		aria-busy={ boolAttr(b.Running) }
 	>
