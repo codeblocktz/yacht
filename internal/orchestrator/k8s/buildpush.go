@@ -40,9 +40,12 @@ func (o *Orchestrator) pushBuiltImage(ctx context.Context, pod string, req orche
 	}
 	req.Log("Pushing " + req.Image + "\n")
 	if err := req.PushLayout(ctx, req.Image, digest, podLayout{o: o, pod: pod}, req.Log); err != nil {
+		// Said where somebody is watching, which is otherwise a log that
+		// stops in the middle of a layer.
+		req.Log("The image could not be pushed: " + err.Error() + "\n")
 		return fmt.Errorf("k8s: push %s: %w", req.Image, err)
 	}
-	if err := o.execInPush(ctx, pod, []string{"touch", handedOver}, io.Discard); err != nil {
+	if err := o.execInPush(ctx, pod, []string{"touch", handedOver}, nil, io.Discard); err != nil {
 		return fmt.Errorf("k8s: the image was pushed, and the push step could not be told: %w", err)
 	}
 	return nil
@@ -82,8 +85,11 @@ func (o *Orchestrator) waitForPushStep(ctx context.Context, pod string) error {
 	return ended
 }
 
-// execInPush runs a command in the push step, its output to stdout.
-func (o *Orchestrator) execInPush(ctx context.Context, pod string, command []string, stdout io.Writer) error {
+// execInPush runs a command in the push step, its output to stdout. stdin may
+// be nil, which gives the command none.
+func (o *Orchestrator) execInPush(
+	ctx context.Context, pod string, command []string, stdin io.Reader, stdout io.Writer,
+) error {
 	run := o.execStream
 	if run == nil {
 		run = o.streamExec
@@ -92,9 +98,10 @@ func (o *Orchestrator) execInPush(ctx context.Context, pod string, command []str
 	err := run(ctx, BuildNamespace, pod, &corev1.PodExecOptions{
 		Container: pushContainer,
 		Command:   command,
+		Stdin:     stdin != nil,
 		Stdout:    true,
 		Stderr:    true,
-	}, remotecommand.StreamOptions{Stdout: stdout, Stderr: &stderr})
+	}, remotecommand.StreamOptions{Stdin: stdin, Stdout: stdout, Stderr: &stderr})
 	if err != nil {
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			return fmt.Errorf("%s: %w: %s", command[0], err, msg)
@@ -102,6 +109,26 @@ func (o *Orchestrator) execInPush(ctx context.Context, pod string, command []str
 		return fmt.Errorf("%s: %w", command[0], err)
 	}
 	return nil
+}
+
+// readLayoutFile writes one file of the layout, $1, to stdout as a tar, and
+// then keeps stdout open until the engine hangs up.
+//
+// The second half is what makes the first arrive. Once a command's stdout
+// closes, the kubelet ends the stream and whatever the engine had not yet read
+// is dropped: up to several megabytes, over WebSocket and SPDY alike, and
+// without an error that says so. A layer is read no faster than the registry
+// takes it, so a large one was regularly cut short just before its end, as
+// "unexpected EOF". cat waits on a stdin that ends with the exec; it has to
+// keep stdout as its own, because redirecting it would close it just the same.
+const readLayoutFile = `tar -C ` + imageLayout + ` -cf - "$1" || exit; exec cat`
+
+// untilDone is a stdin with nothing on it that ends when ctx does.
+type untilDone struct{ ctx context.Context }
+
+func (u untilDone) Read([]byte) (int, error) {
+	<-u.ctx.Done()
+	return 0, io.EOF
 }
 
 // podLayout is the layout the Dockerfile step left, read through the push
@@ -127,7 +154,7 @@ func (l podLayout) Open(ctx context.Context, path string, limit int64) (io.ReadC
 	go func() {
 		var err error
 		if panicked := l.o.guard().Once("read a built image", func() {
-			err = l.o.execInPush(ctx, l.pod, []string{"tar", "-C", imageLayout, "-cf", "-", path}, pw)
+			err = l.o.execInPush(ctx, l.pod, []string{"/bin/sh", "-c", readLayoutFile, "tar", path}, untilDone{ctx}, pw)
 		}); panicked != nil {
 			err = panicked
 		}

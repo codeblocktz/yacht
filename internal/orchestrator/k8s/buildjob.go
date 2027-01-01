@@ -603,7 +603,8 @@ echo "Built $IMAGE"
 // and pushes it from where the credential already is; then it writes
 // handedOver, and this step ends. Nothing from the image is executed
 // anywhere on the way: no Dockerfile frontend reads it, so no ONBUILD
-// trigger fires, and the only program run here is tar, from the git image.
+// trigger fires, and the only programs run here are the git image's own tar
+// and cat.
 //
 // The workspace is mounted read-only. With no Dockerfile built it ends at
 // once, which is every buildpacks build. It gives up after as long as a build

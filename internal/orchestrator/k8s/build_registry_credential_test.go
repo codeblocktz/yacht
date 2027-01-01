@@ -398,7 +398,10 @@ type layoutEntry struct {
 }
 
 // fakePushStep answers execs in the push step: a tar holding entries for
-// tar, and success for anything else. It records every command.
+// the layout reader, and success for anything else. It records every command.
+//
+// Like the real one, the reader ends only once its stdin does: a command that
+// closes its stdout before the engine has read it all loses the end of it.
 func fakePushStep(t *testing.T, o *Orchestrator, entries func(path string) []layoutEntry) *[][]string {
 	t.Helper()
 	var commands [][]string
@@ -410,8 +413,11 @@ func fakePushStep(t *testing.T, o *Orchestrator, entries func(path string) []lay
 		if ns != BuildNamespace || opts.Container != pushContainer {
 			return errors.New("exec outside the push step")
 		}
-		if opts.Command[0] != "tar" {
+		if opts.Command[0] != "/bin/sh" {
 			return nil
+		}
+		if !opts.Stdin || streams.Stdin == nil {
+			return errors.New("the layout reader has no stdin to wait on")
 		}
 		tw := tar.NewWriter(streams.Stdout)
 		for _, e := range entries(opts.Command[len(opts.Command)-1]) {
@@ -426,7 +432,11 @@ func fakePushStep(t *testing.T, o *Orchestrator, entries func(path string) []lay
 				return err
 			}
 		}
-		return tw.Close()
+		if err := tw.Close(); err != nil {
+			return err
+		}
+		_, err := io.Copy(io.Discard, streams.Stdin)
+		return err
 	}
 	return &commands
 }
@@ -474,7 +484,7 @@ func TestTheLayoutIsReadAsPlainFilesOnly(t *testing.T) {
 			if string(body) != tc.entries[0].body || size != int64(len(body)) {
 				t.Errorf("read %q (%d)", body, size)
 			}
-			want := []string{pushContainer, "tar", "-C", imageLayout, "-cf", "-", tc.path}
+			want := []string{pushContainer, "/bin/sh", "-c", readLayoutFile, "tar", tc.path}
 			if got := (*commands)[0]; strings.Join(got, " ") != strings.Join(want, " ") {
 				t.Errorf("ran %q, want %q", got, want)
 			}
@@ -538,11 +548,16 @@ func TestTheEnginePushesTheDockerfileImageThenReleasesThePushStep(t *testing.T) 
 	// A failed push leaves the push step waiting, for the Job's deletion to
 	// end.
 	*commands = nil
+	var logged strings.Builder
+	req.Log = func(line string) { logged.WriteString(line) }
 	req.PushLayout = func(context.Context, string, string, orchestrator.LayoutFiles, func(string)) error {
 		return errors.New("refused")
 	}
 	if err := o.pushBuiltImage(context.Background(), "build-pod", req, digest); err == nil {
 		t.Fatal("a refused push succeeded")
+	}
+	if !strings.Contains(logged.String(), "could not be pushed: refused") {
+		t.Errorf("the build log does not say why it stopped: %q", logged.String())
 	}
 	for _, c := range *commands {
 		if c[1] == "touch" {
